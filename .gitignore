@@ -1,0 +1,19 @@
+# 环境变量（包含真实密钥）
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 数据库
+*.db
+
+# 日志
+logs/
+
+# 虚拟环境
+.venv/
+
+# IDE
+.idea/
