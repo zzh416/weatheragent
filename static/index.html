@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 旅行智能助手</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f172a;color:#e2e8f0;height:100vh;display:flex}
+/* 左侧表单 */
+.sidebar{width:340px;background:#1e293b;padding:20px;display:flex;flex-direction:column;gap:12px;flex-shrink:0;overflow-y:auto}
+.sidebar h1{font-size:1.1em;text-align:center;color:#38bdf8}
+.sidebar label{font-size:.8em;color:#94a3b8;margin-bottom:-8px}
+.sidebar select,.sidebar input,.sidebar textarea{
+  width:100%;padding:8px 10px;border-radius:6px;border:1px solid #334155;
+  background:#0f172a;color:#e2e8f0;font-size:.82em
+}
+.sidebar select:focus,.sidebar input:focus,.sidebar textarea:focus{outline:none;border-color:#38bdf8}
+.sidebar textarea{resize:none;height:70px}
+.row{display:flex;gap:8px}
+.row>*{flex:1}
+.sidebar button{
+  padding:10px;border:none;border-radius:8px;cursor:pointer;font-size:.9em;font-weight:600;transition:.2s
+}
+.btn-go{background:#2563eb;color:#fff}
+.btn-go:hover{background:#1d4ed8}
+.btn-go:disabled{background:#475569;cursor:not-allowed}
+.tag{display:inline-block;padding:2px 8px;background:#334155;border-radius:4px;font-size:.75em;margin:2px;cursor:pointer}
+.tag:hover{background:#475569}
+/* 右侧 */
+.main{flex:1;display:flex;flex-direction:column;min-width:0}
+.result{flex:1;overflow-y:auto;padding:20px}
+.result .bubble{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px 20px;line-height:1.7;font-size:.88em}
+.result .bubble h1,.result .bubble h2,.result .bubble h3{font-size:1.05em;margin:10px 0 6px;color:#38bdf8}
+.result .bubble h1{font-size:1.2em}
+.result .bubble ul,.result .bubble ol{padding-left:20px;margin:4px 0}
+.result .bubble table{width:100%;border-collapse:collapse;margin:8px 0;font-size:.78em}
+.result .bubble td,.result .bubble th{border:1px solid #475569;padding:5px 7px;text-align:left}
+.result .bubble code{background:#334155;padding:1px 4px;border-radius:3px;font-size:.85em}
+.result .bubble blockquote{border-left:3px solid #38bdf8;padding-left:12px;margin:8px 0;color:#94a3b8}
+.result .bubble strong{color:#f8fafc}
+.placeholder{text-align:center;color:#475569;margin-top:100px;font-size:1.5em}
+/* 日志面板 */
+.log-panel{background:#0a0f1a;border-top:1px solid #334155;max-height:160px;overflow-y:auto;padding:8px 14px;font-family:'Consolas','Monaco',monospace;font-size:.72em;color:#64748b}
+.log-row{margin:1px 0;white-space:pre-wrap;word-break:break-all}
+.log-row.error{color:#f87171}
+.log-row.done{color:#4ade80}
+.spinner{display:none;align-items:center;gap:6px;color:#94a3b8;font-size:.75em;margin-top:4px}
+.spinner.active{display:flex}
+.dot{width:6px;height:6px;border-radius:50%;background:#38bdf8;animation:blink 1s infinite}
+@keyframes blink{50%{opacity:0}}
+</style>
+</head>
+<body>
+
+<div class="sidebar">
+  <h1>✈️ AI 旅行助手</h1>
+
+  <!-- 登录/注册 -->
+  <div id="authBox" style="background:#0f172a;border-radius:8px;padding:10px;margin-bottom:8px">
+    <div id="authForm">
+      <input id="authUser" placeholder="用户名" style="margin-bottom:4px">
+      <input id="authPass" type="password" placeholder="密码" style="margin-bottom:4px">
+      <div style="display:flex;gap:4px">
+        <button onclick="doLogin()" style="flex:1;padding:6px;font-size:.75em">登录</button>
+        <button onclick="doRegister()" style="flex:1;padding:6px;font-size:.75em;background:#475569">注册</button>
+      </div>
+      <div id="authMsg" style="font-size:.7em;color:#ef4444;margin-top:4px"></div>
+    </div>
+    <div id="authInfo" style="display:none">
+      <span style="font-size:.8em;color:#4ade80" id="authName"></span>
+      <button onclick="doLogout()" style="float:right;font-size:.7em;padding:2px 8px;background:#475569">退出</button>
+    </div>
+  </div>
+
+  <label>目的地</label>
+  <select id="province" onchange="onDestProvince()"><option value="">选择省份</option></select>
+  <select id="city"><option value="">选择城市</option></select>
+
+  <label style="margin-top:4px">出发地</label>
+  <select id="originProvince" onchange="onOriginProvince()"><option value="">选择省份</option></select>
+  <select id="originCity"><option value="">选择城市</option></select>
+
+  <div class="row">
+    <div><label>出发日期</label><input type="date" id="startDate" onchange="onDateChange()"></div>
+    <div><label>返程日期</label><input type="date" id="endDate" onchange="onDateChange()"></div>
+  </div>
+  <label style="font-size:.75em;color:#ef4444;display:none" id="dateErr">返程日期不能早于出发日期</label>
+  <label style="font-size:.75em;color:#64748b" id="daysLabel">天数：-</label>
+
+  <div class="row">
+    <div><label>预算 (CNY)</label><input type="number" id="budget" placeholder="如 8000" value="8000"></div>
+    <div><label>人数</label><input type="number" id="travelers" value="1" min="1" max="20"></div>
+  </div>
+
+  <label>偏好备注</label>
+  <textarea id="notes" placeholder="如：喜欢动漫和美食、带孩子、不想太累、对住宿有要求等"></textarea>
+
+  <button class="btn-go" id="btnGo" onclick="submit()">🚀 开始规划</button>
+  <div class="spinner" id="spinner"><span class="dot"></span> 规划中...</div>
+
+  <div style="font-size:.7em;color:#475569;text-align:center;margin-top:auto">
+    Powered by Qwen-Plus | FastAPI + SSE
+  </div>
+</div>
+
+<div class="main">
+  <div class="result" id="result">
+    <div class="placeholder">👈 填写旅行信息，点击"开始规划"</div>
+  </div>
+  <div class="log-panel" id="logs"></div>
+</div>
+
+<script>
+let locations = {};
+let eventSource = null;
+let currentTaskId = null;
+let pollTimer = null;
+// 用户认证
+let authToken = localStorage.getItem('travel_token') || '';
+let userId = localStorage.getItem('travel_user_id') || '';
+
+function updateAuthUI() {
+  const formEl = document.getElementById('authForm');
+  const infoEl = document.getElementById('authInfo');
+  if (!formEl || !infoEl) return;
+  formEl.style.display = authToken ? 'none' : 'block';
+  infoEl.style.display = authToken ? 'block' : 'none';
+  if (authToken) {
+    document.getElementById('authName').textContent = '已登录: ' + (localStorage.getItem('travel_username') || userId);
+  }
+}
+// DOM 加载完成后再执行
+document.addEventListener('DOMContentLoaded', updateAuthUI);
+// 兜底：如果 DOMContentLoaded 已触发则直接执行
+if (document.readyState !== 'loading') updateAuthUI();
+
+async function doLogin() {
+  const u = document.getElementById('authUser').value.trim();
+  const p = document.getElementById('authPass').value;
+  if (!u || !p) return;
+  try {
+    const r = await fetch('/api/auth/login', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: u, password: p})
+    });
+    if (!r.ok) { const d = await r.json(); throw new Error(d.detail || '登录失败'); }
+    const d = await r.json();
+    authToken = d.token; userId = d.user_id;
+    localStorage.setItem('travel_token', authToken);
+    localStorage.setItem('travel_user_id', userId);
+    localStorage.setItem('travel_username', d.username);
+    updateAuthUI();
+    document.getElementById('authMsg').textContent = '';
+  } catch(e) { document.getElementById('authMsg').textContent = e.message; }
+}
+
+async function doRegister() {
+  const u = document.getElementById('authUser').value.trim();
+  const p = document.getElementById('authPass').value;
+  if (u.length < 2 || p.length < 4) {
+    document.getElementById('authMsg').textContent = '用户名至少2位，密码至少4位'; return;
+  }
+  try {
+    const r = await fetch('/api/auth/register', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: u, password: p})
+    });
+    if (!r.ok) { const d = await r.json(); throw new Error(d.detail || '注册失败'); }
+    const d = await r.json();
+    authToken = d.token; userId = d.user_id;
+    localStorage.setItem('travel_token', authToken);
+    localStorage.setItem('travel_user_id', userId);
+    localStorage.setItem('travel_username', d.username);
+    updateAuthUI();
+    document.getElementById('authMsg').textContent = '';
+  } catch(e) { document.getElementById('authMsg').textContent = e.message; }
+}
+
+function doLogout() {
+  authToken = ''; userId = '';
+  localStorage.removeItem('travel_token');
+  localStorage.removeItem('travel_user_id');
+  localStorage.removeItem('travel_username');
+  updateAuthUI();
+}
+
+// SSE 超时降级轮询
+
+// 加载地点数据（省→市 两级）
+(async function loadLocations() {
+  try {
+    const resp = await fetch('/api/locations');
+    locations = await resp.json();
+    const sorted = Object.keys(locations).sort();
+    for (const sel of ['province', 'originProvince']) {
+      const el = document.getElementById(sel);
+      for (const prov of sorted) el.appendChild(new Option(prov, prov));
+    }
+    console.log('地点加载完成: ' + Object.keys(locations).length + ' 个省份');
+  } catch (err) {
+    console.error('地点加载失败:', err);
+  }
+})();
+
+// --- 目的地级联 ---
+function onDestProvince() {
+  fillCity('city', document.getElementById('province').value);
+}
+// --- 出发地级联 ---
+function onOriginProvince() {
+  fillCity('originCity', document.getElementById('originProvince').value);
+}
+
+function fillCity(cityId, provinceVal) {
+  const ci = document.getElementById(cityId);
+  ci.innerHTML = '<option value="">选择城市</option>';
+  if (!provinceVal || !locations[provinceVal]) return;
+  for (const city of locations[provinceVal].sort()) {
+    ci.appendChild(new Option(city, city));
+  }
+}
+
+// --- 日期校验 ---
+function onDateChange() {
+  const s = document.getElementById('startDate').value;
+  const e = document.getElementById('endDate').value;
+  const err = document.getElementById('dateErr');
+  // 自动补返程日期
+  if (s && !e) {
+    const d = new Date(s);
+    d.setDate(d.getDate() + 4);
+    document.getElementById('endDate').value = d.toISOString().split('T')[0];
+  }
+  // 校验
+  if (s && e && new Date(e) < new Date(s)) {
+    err.style.display = 'block';
+  } else {
+    err.style.display = 'none';
+  }
+  calcDays();
+}
+function calcDays() {
+  const s = document.getElementById('startDate').value;
+  const e = document.getElementById('endDate').value;
+  const lbl = document.getElementById('daysLabel');
+  const err = document.getElementById('dateErr');
+  if (s && e && new Date(e) >= new Date(s)) {
+    const days = Math.max(1, Math.round((new Date(e)-new Date(s))/86400000) + 1);
+    lbl.textContent = '天数：' + days + ' 天';
+    err.style.display = 'none';
+  } else if (s && e) {
+    lbl.textContent = '天数：-';
+  } else {
+    lbl.textContent = '天数：-';
+  }
+}
+
+function _placeText(prov, city) {
+  if (!prov) return '';
+  return city ? city + '，' + prov : prov;
+}
+
+// --- 构建查询 ---
+function buildQuery() {
+  const place = _placeText(
+    document.getElementById('province').value,
+    document.getElementById('city').value
+  );
+  const origin = _placeText(
+    document.getElementById('originProvince').value,
+    document.getElementById('originCity').value
+  );
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  const budget = document.getElementById('budget').value;
+  const travelers = document.getElementById('travelers').value;
+  const notes = document.getElementById('notes').value.trim();
+
+  const s = start ? new Date(start) : null;
+  const e = end ? new Date(end) : null;
+  const days = (s && e && e >= s) ? Math.max(1, Math.round((e-s)/86400000)+1) : 5;
+  const startLabel = start || '待定日期';
+
+  let q = `我准备${startLabel}${end?'到'+end:''}去${place}玩${days}天`;
+  if (origin) q = `从${origin}出发，` + q;
+  if (travelers && parseInt(travelers) > 1) q += `，${travelers}人`;
+  if (budget && parseInt(budget) > 0) q += `，预算${budget}元`;
+  if (notes) q += `，${notes}`;
+  q += '，帮我规划';
+  return q;
+}
+
+// 提交前校验
+function submit() {
+  if (eventSource) return;
+  const s = document.getElementById('startDate').value;
+  const e = document.getElementById('endDate').value;
+  if (s && e && new Date(e) < new Date(s)) {
+    document.getElementById('dateErr').style.display = 'block';
+    return;
+  }
+  if (!document.getElementById('province').value) {
+    addLog('请选择目的地省份', 'error');
+    return;
+  }
+  doSubmit();
+}
+
+function addLog(text, cls) {
+  const d = document.createElement('div');
+  d.className = 'log-row' + (cls ? ' ' + cls : '');
+  d.textContent = typeof text === 'string' ? text : '';
+  document.getElementById('logs').appendChild(d);
+  const lp = document.getElementById('logs');
+  lp.scrollTop = lp.scrollHeight;
+}
+
+function renderMarkdown(text) {
+  if (!text) return '';
+  return text
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/^#### (.+)$/gm,'<h4>$1</h4>')
+    .replace(/^### (.+)$/gm,'<h3>$1</h3>')
+    .replace(/^## (.+)$/gm,'<h2>$1</h2>')
+    .replace(/^# (.+)$/gm,'<h1>$1</h1>')
+    .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g,'<em>$1</em>')
+    .replace(/`(.+?)`/g,'<code>$1</code>')
+    .replace(/^> (.+)$/gm,'<blockquote>$1</blockquote>')
+    .replace(/^- (.+)$/gm,'<li>$1</li>')
+    .replace(/(<li>.*<\/li>\n?)+/g,'<ul>$&</ul>')
+    .replace(/\|(.+)\|/g, m => '<tr>' + m.slice(1,-1).split('|').map(c=>'<td>'+c+'</td>').join('') + '</tr>')
+    .replace(/(<tr>.*<\/tr>\n?)+/g,'<table>$&</table>')
+    .replace(/\n\n/g,'<br><br>')
+    .replace(/\n/g,'<br>');
+}
+
+async function doSubmit() {
+  const query = buildQuery();
+  if (!query.includes('去') || !query.includes('玩')) {
+    addLog('请至少选择目的地和日期', 'error');
+    return;
+  }
+
+  document.getElementById('btnGo').disabled = true;
+  document.getElementById('spinner').classList.add('active');
+  document.getElementById('logs').innerHTML = '';
+  document.getElementById('result').innerHTML = '';
+
+  try {
+    const res = await fetch('/api/plan', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? {'Authorization': 'Bearer ' + authToken} : {})
+      },
+      body: JSON.stringify({query})
+    });
+    const {task_id} = await res.json();
+    currentTaskId = task_id;
+    addLog('[系统] 任务已创建: ' + task_id);
+
+    eventSource = new EventSource('/api/plan/' + task_id + '/stream');
+
+    let streamBuffer = '';
+    let streamStarted = false;
+
+    eventSource.addEventListener('log', e => {
+      const d = JSON.parse(e.data);
+      const msg = d.message || d.data?.message || '';
+      if (msg) addLog(msg);
+    });
+
+    // 流式输出：逐字渲染最终回答
+    eventSource.addEventListener('stream', e => {
+      if (!streamStarted) {
+        streamStarted = true;
+        streamBuffer = '';
+        document.getElementById('result').innerHTML = '<div class="bubble" id="streamResult"></div>';
+      }
+      const d = JSON.parse(e.data);
+      streamBuffer += (d.message || '');
+      const el = document.getElementById('streamResult');
+      if (el) el.innerHTML = renderMarkdown(streamBuffer);
+    });
+
+    eventSource.addEventListener('done', e => {
+      const d = JSON.parse(e.data);
+      if (!streamStarted && d.data?.result?.answer) {
+        document.getElementById('result').innerHTML =
+          '<div class="bubble">' + renderMarkdown(d.data.result.answer) + '</div>';
+      }
+      addLog('[✓ 规划完成，耗时约 ' + (d.data?.result?.elapsed || '?') + 's]', 'done');
+      cleanup();
+    });
+
+    eventSource.addEventListener('error', e => {
+      // SSE 错误时不放弃，降级为轮询
+      if (eventSource) { eventSource.close(); eventSource = null; }
+      if (!pollTimer) startPoll();
+    });
+
+    eventSource.onerror = () => {
+      // SSE 连接断开时自动切换轮询
+      if (eventSource) { eventSource.close(); eventSource = null; }
+      if (!pollTimer) {
+        addLog('[SSE 断开，切换轮询模式]');
+        startPoll();
+      }
+    };
+
+  } catch(err) {
+    addLog('[请求失败] ' + err.message, 'error');
+    cleanup();
+  }
+}
+
+// SSE 断开后自动降级轮询，每 2 秒查一次任务状态
+function startPoll() {
+  addLog('[轮询] 正在等待任务完成...');
+  pollTimer = setInterval(async () => {
+    try {
+      const r = await fetch('/api/plan/' + currentTaskId);
+      const data = await r.json();
+      if (data.status === 'done' && data.result?.answer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        document.getElementById('result').innerHTML =
+          '<div class="bubble">' + renderMarkdown(data.result.answer) + '</div>';
+        addLog('[✓ 规划完成（轮询获取）]', 'done');
+        cleanup();
+      } else if (data.status === 'error') {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        addLog('[✗ 任务失败] ' + (data.error || ''), 'error');
+        cleanup();
+      }
+    } catch(e) {
+      // 网络抖动，继续重试
+    }
+  }, 2000);
+}
+
+function cleanup() {
+  document.getElementById('btnGo').disabled = false;
+  document.getElementById('spinner').classList.remove('active');
+  if (eventSource) { eventSource.close(); eventSource = null; }
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  currentTaskId = null;
+}
+</script>
+</body>
+</html>

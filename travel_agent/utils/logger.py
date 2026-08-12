@@ -16,6 +16,7 @@ LOG_EVENTS: deque = deque(maxlen=_MAX_LOG_EVENTS)
 
 
 def _timestamp() -> str:
+    """返回当前时间的格式化字符串（HH:MM:SS）。"""
     return datetime.now().strftime("%H:%M:%S")
 
 
@@ -36,12 +37,14 @@ class AgentLogger:
     """
 
     def __init__(self, tag: str = "Agent"):
+        """初始化日志标签和空计时器字典，用于标识 Agent 名称和测量步骤耗时。"""
         self.tag = tag
         self._timers: dict[str, float] = {}
 
     # ---- 内部 ----
 
     def _emit(self, level: str, message: str, data: Any = None, **kwargs) -> None:
+        """将日志事件输出到控制台（带颜色）并写入全局缓冲供 UI 读取。"""
         ts = _timestamp()
         elapsed = kwargs.pop("elapsed", None)
 
@@ -84,7 +87,7 @@ class AgentLogger:
         LOG_EVENTS.append(event)
 
     def _print_data(self, data: Any, indent: int = 6) -> None:
-        """格式化打印数据，限制长度"""
+        """格式化打印数据到 stderr，限制输出长度防止刷屏。"""
         prefix = " " * indent
         if isinstance(data, dict):
             s = json.dumps(data, ensure_ascii=False, indent=2)
@@ -155,10 +158,6 @@ class AgentLogger:
         """一般信息"""
         data = kwargs if kwargs else None
         self._emit("INFO", message, data)
-
-
-# 全局默认 logger
-_default_logger: Optional[AgentLogger] = None
 
 
 def get_logger(tag: str = "Agent") -> AgentLogger:

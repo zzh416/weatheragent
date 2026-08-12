@@ -18,7 +18,11 @@
       "Bash(do echo:*)",
       "Read(//e/weatheragent/**)",
       "Bash(done)",
-      "Bash(netstat:*)"
+      "Bash(netstat:*)",
+      "Bash(rm:*)",
+      "Skill(add-docstrings)",
+      "Bash(mkdir:*)",
+      "Skill(code-repair)"
     ]
   }
 }

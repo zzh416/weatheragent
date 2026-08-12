@@ -64,8 +64,12 @@ class SkillLoader:
     """
 
     def __init__(self, skills_dir: str = None):
+        """设置 Skill 目录路径并初始化元数据、指令、参考知识、脚本和已编译函数的五级缓存字典。"""
         if skills_dir is None:
-            skills_dir = os.path.dirname(os.path.abspath(__file__))
+            skills_dir = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                ".claude", "skills"
+            )
         self.skills_dir = skills_dir
         # 缓存
         self._meta_cache: dict[str, SkillMeta] = {}
@@ -270,7 +274,7 @@ class SkillLoader:
     # Level 5: 编译 + 执行脚本
     # ================================================================
     def _compile(self, name: str, script_name: str = None) -> Optional[callable]:
-        """编译脚本为可执行函数（缓存）"""
+        """通过 exec 编译脚本代码为可执行函数并缓存"""
         cache_key = f"{name}:{script_name or '__default__'}"
         if cache_key in self._func_cache:
             return self._func_cache[cache_key]
@@ -311,17 +315,47 @@ class SkillLoader:
             ctx_str = " ".join(f"{k}={v}" for k, v in ctx.items()) if ctx else ""
             log_fn(f"{msg} {ctx_str}".strip())
 
+        def _cache_key(prefix, *args):
+            raw = f"{prefix}:{':'.join(str(a) for a in args)}"
+            return raw.replace(" ", "_")[:200]
+
+        def _cache_get(key):
+            try:
+                from ...memory.session_cache import get_session_cache
+                return get_session_cache().get(f"skill:{key}")
+            except Exception:
+                return None
+
+        def _cache_set(key, value, ttl):
+            try:
+                from ...memory.session_cache import get_session_cache
+                get_session_cache().set(f"skill:{key}", value, ttl)
+            except Exception:
+                pass
+
         async def try_mcp_or_llm(mcp_manager, server, tool, mcp_args,
                                   system_prompt, user_content, error_result=None):
-            """先尝试 MCP 调用，失败则用 LLM 降级"""
+            """优先 MCP 调用（2s 超时），失败立刻 LLM 降级。带缓存避免重复调用。"""
+            # 缓存 TTL 按服务类型区分
+            cache_ttl = 21600 if server == "hotel" else 1800
+            ck = _cache_key(server, tool, _json_mod.dumps(mcp_args, sort_keys=True, ensure_ascii=False))
+            cached = _cache_get(ck)
+            if cached:
+                return cached
+
             if mcp_manager:
                 try:
-                    result = await mcp_manager.call_tool(server, tool, mcp_args)
+                    result = await asyncio.wait_for(
+                        mcp_manager.call_tool(server, tool, mcp_args), timeout=2
+                    )
                     if isinstance(result, dict) and "error" in result:
                         _log_skill("warning", f"MCP {server}/{tool} 返回错误",
                                    error=result["error"])
                     else:
+                        _cache_set(ck, result, cache_ttl)
                         return result
+                except asyncio.TimeoutError:
+                    _log_skill("warning", f"MCP {server}/{tool} 超时(2s)，使用 LLM 降级")
                 except Exception:
                     _log_skill("warning", f"MCP {server}/{tool} 调用失败，使用 LLM 降级")
             else:
@@ -340,7 +374,9 @@ class SkillLoader:
                 if content.startswith("```"):
                     lines = content.split("\n")
                     content = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-                return json.loads(content)
+                data = _json_mod.loads(content)
+                _cache_set(ck, data, 3600)
+                return data
             except Exception as e:
                 _log_skill("error", f"LLM 降级也失败: {e}", server=server, tool=tool)
 
@@ -386,10 +422,8 @@ class SkillLoader:
                 result = await result
             return result
         except asyncio.CancelledError:
-            _capture_skill_error(name, "cancelled", "执行被取消")
             return {"error": f"Skill '{name}' 执行被取消"}
         except Exception as e:
-            _capture_skill_error(name, type(e).__name__, str(e))
             return {"error": f"Skill '{name}' 执行异常: {str(e)}"}
 
     # ================================================================
@@ -458,19 +492,3 @@ def get_loader(skills_dir: Optional[str] = None) -> SkillLoader:
     return _default_loader
 
 
-def _capture_skill_error(skill_name: str, exc_type: str, message: str) -> None:
-    """将 Skill 执行错误记录到 Error Recovery 系统。"""
-    try:
-        from ..error_recovery import get_collector, ErrorType
-        # 创建一个模拟异常对象用于记录
-        collector = get_collector()
-        # 直接创建 ErrorRecord 写入
-        from ..error_recovery import ErrorLogger
-        logger = ErrorLogger()
-        logger.log_error(
-            error_type=ErrorType.SKILL_ERROR.value,
-            exception=RuntimeError(message),
-            skill_name=skill_name,
-        )
-    except Exception:
-        pass  # 错误收集本身不应抛异常

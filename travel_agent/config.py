@@ -17,20 +17,9 @@ LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 LLM_MODEL = "qwen-plus"
 
 # ============================================================
-# 天气 API (OpenWeatherMap)
-# ============================================================
-OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
-OPENWEATHER_BASE_URL = "https://api.openweathermap.org/data/2.5"
-
-# ============================================================
-# SerpAPI (Google Hotels / Flights)
+# SerpAPI (Google Hotels)
 # ============================================================
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "")
-
-# ============================================================
-# 汇率 API
-# ============================================================
-EXCHANGE_API_URL = "https://api.exchangerate-api.com/v4/latest"
 
 # ============================================================
 # 高德地图 (外部 MCP)
@@ -38,19 +27,14 @@ EXCHANGE_API_URL = "https://api.exchangerate-api.com/v4/latest"
 AMAP_API_KEY = os.getenv("AMAP_API_KEY", "")
 
 # ============================================================
-# Agent 参数
+# 数据库 (PostgreSQL 主存储 / SQLite 降级)
 # ============================================================
-MAX_PARALLEL_AGENTS = 5
-MCP_TIMEOUT = 30          # MCP 工具调用超时（秒）
-BUDGET_CURRENCY = "CNY"
-TEMPERATURE_EXTRACT = 0.3  # 参数提取用低温度
-TEMPERATURE_GENERATE = 0.5  # 行程生成用中温度
+# DATABASE_URL 如: postgresql://user:pass@localhost:5432/travel_agent
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-# ============================================================
-# Coordinator / Evaluator 参数
-# ============================================================
-EVALUATION_THRESHOLD = 70   # 评估通过的最低分数
-MAX_REFINE_ROUNDS = 2       # 不达标时最多精炼轮数
+# Redis 缓存 (可选，不可用时自动降级)
+# REDIS_URL 如: redis://localhost:6379/0
+REDIS_URL = os.getenv("REDIS_URL", "")
 
 # ============================================================
 # 路径

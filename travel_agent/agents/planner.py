@@ -1,479 +1,338 @@
 # travel_agent/agents/planner.py
-"""Planner Agent — 需求分析 + 任务分解 + 并行调度 + 结果整合"""
+"""Planner Agent — 全链路：意图分析→3 Agent 并行查询→概况规划→逐天行程→最终回答"""
 
 import asyncio
 import json
 import time
-from typing import Any
-
 from .base import BaseAgent, AgentResult
 from .weather_agent import WeatherAgent
-from .attraction_agent import AttractionAgent
 from .hotel_agent import HotelAgent
-from .route_agent import RouteAgent
-from .search_agent import SearchAgent
-from .budget_agent import BudgetAgent
-from .schedule_agent import ScheduleAgent
-from .recommendation_agent import RecommendationAgent
+from .attraction_agent import AttractionAgent
 
 
 def _weekday_cn(weekday: int) -> str:
-    """将数字星期转换为中文星期名称。"""
     return ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][weekday]
 
 
-class PlannerAgent(BaseAgent):
-    """主控 Agent — 负责全链路编排
+def _extract_json(text: str, default: dict = None) -> dict:
+    """三级 JSON 提取：直接解析 → 提取```json``` → 提取{...} → 模板兜底。"""
+    if default is None: default = {}
+    try: return json.loads(text)
+    except (json.JSONDecodeError, TypeError): pass
+    import re
+    m = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', text, re.DOTALL)
+    if m:
+        try: return json.loads(m.group(1))
+        except (json.JSONDecodeError, TypeError): pass
+    m = re.search(r'(\{.*\}|\[.*\])', text, re.DOTALL)
+    if m:
+        try: return json.loads(m.group(1))
+        except (json.JSONDecodeError, TypeError): pass
+    return default
 
-    流程：
-    1. LLM 分析用户需求 → 提取意图参数
-    2. 拆解子任务，标记依赖关系
-    3. 并行调度 Weather + Attraction + Hotel + Traffic + Search
-    4. 汇总结果 → Budget Agent → Schedule Agent
-    5. 整合最终回答
-    """
+
+# ── 行程生成工具函数 ──
+
+def _build_day_list(dates_str: str) -> list[dict]:
+    parts = dates_str.split("~")
+    if len(parts) != 2: return [{"date": dates_str, "day_index": 0}]
+    import datetime as _dt
+    try:
+        s = _dt.date.fromisoformat(parts[0].strip())
+        e = _dt.date.fromisoformat(parts[1].strip())
+    except ValueError: return [{"date": dates_str, "day_index": 0}]
+    days, wds = [], ["星期一","星期二","星期三","星期四","星期五","星期六","星期日"]
+    while s <= e:
+        days.append({"date": s.isoformat(), "day_index": len(days), "day_of_week": wds[s.weekday()]})
+        s += _dt.timedelta(days=1)
+    return days
+
+
+def _zone_hint(idx: int, total: int, dest: str) -> str:
+    if idx == 0: return "以到达和安顿为主，安排酒店周边轻松活动"
+    if idx == total - 1: return "以轻松收尾为主，预留返程时间"
+    return {1:"市中心核心景点", 2:"市中心次要景点/特色街区", 3:"近郊自然风光", 4:"远郊深度体验"}.get(idx, f"继续探索{dest}")
+
+
+async def _verify_distances(dest: str, days: list[dict]) -> list[str]:
+    """高德 geocode + 距离矩阵 → 驾车>90min 报警。"""
+    places = set()
+    for d in (days or []):
+        for a in d.get("schedule", []):
+            loc = a.get("location", "")
+            if loc and len(loc) > 2: places.add(loc[:50])
+    if len(places) < 2: return []
+    from ..config import AMAP_API_KEY
+    import requests as _req
+    coords = {}
+    for p in list(places)[:15]:
+        try:
+            r = _req.get("https://restapi.amap.com/v3/geocode/geo", params={"key": AMAP_API_KEY, "address": f"{dest}{p[:30]}", "city": dest}, timeout=3)
+            gc = r.json().get("geocodes", [])
+            if gc: coords[p] = gc[0]["location"]
+        except Exception: continue
+    if len(coords) < 2: return []
+    locs = list(coords.values())[:10]
+    ol = "|".join(locs)
+    try:
+        r = _req.get("https://restapi.amap.com/v3/distance", params={"key": AMAP_API_KEY, "origins": ol, "destination": ol, "type": "1"}, timeout=5)
+        names = list(coords.keys())[:10]
+        warnings = []
+        for i, row in enumerate(r.json().get("results", [])):
+            for j, el in enumerate(row.get("elements", [])):
+                dur = int(el.get("duration", 0))
+                if i != j and dur > 5400:
+                    warnings.append(f"⚠️ {names[i]} → {names[j]} 驾车 {int(el.get('distance',0))//1000}km/{dur//60}min，应避免同日安排")
+        return warnings[:5]
+    except Exception: return []
+
+
+class PlannerAgent(BaseAgent):
+    """Planner — 意图分析 → 3 Agent 并行 → 概况规划 → 逐天行程 → 最终回答"""
 
     name = "planner"
     description = "旅行规划主控 Agent"
+    skill_names = ["poi_search", "knowledge_query", "itinerary_generate"]
 
     def __init__(self, llm_client=None, mcp_manager=None):
         super().__init__(llm_client, mcp_manager)
-        # 子 Agent 注册表
         self._sub_agents = {}
 
-    def _get_sub_agents(self) -> dict:
-        """懒加载子 Agent，返回子 Agent 字典。"""
+    def _get_agents(self) -> dict:
         if not self._sub_agents:
             self._sub_agents = {
                 "weather": WeatherAgent(self.llm_client, self.mcp_manager),
-                "attraction": AttractionAgent(self.llm_client, self.mcp_manager),
                 "hotel": HotelAgent(self.llm_client, self.mcp_manager),
-                "route": RouteAgent(self.llm_client, self.mcp_manager),
-                "search": SearchAgent(self.llm_client, self.mcp_manager),
-                "budget": BudgetAgent(self.llm_client, self.mcp_manager),
-                "schedule": ScheduleAgent(self.llm_client, self.mcp_manager),
-                "recommendation": RecommendationAgent(self.llm_client, self.mcp_manager),
+                "attraction": AttractionAgent(self.llm_client, self.mcp_manager),
             }
         return self._sub_agents
 
     async def run(self, task: str, context: dict = None) -> AgentResult:
-        """主入口 — 接收用户自然语言，返回完整旅行计划"""
-        if context is None:
-            context = {}
-
+        if context is None: context = {}
         context["raw_query"] = task
-        start_time = time.time()
+        t0 = time.time()
+
+        # 加载偏好记忆
+        uid = context.get("user_id", "")
+        mem_ctx = ""
+        if uid and uid != "anonymous":
+            try:
+                from ..memory import MemoryManager
+                mm = MemoryManager()
+                mems = mm.search_memory(uid, min_importance=1)
+                if mems: mem_ctx += "[偏好]\n" + "\n".join(f"- {m['memory_value']}" for m in mems[:5]) + "\n\n"
+            except Exception: pass
 
         try:
-            # Step 1: 需求分析
-            intent = await self._analyze_intent(task)
+            intent = await self._analyze_intent(task, mem_ctx)
             if "error" in intent:
                 return AgentResult(agent_name=self.name, success=False, error=intent["error"])
-
-            # 合并 intent 到 context
             context.update(intent)
 
-            # Step 2: 并行调度第一波 (Weather + Attraction + Hotel + Traffic + Search)
-            phase1_results = await self._execute_phase1(intent, context)
+            # Phase 1: 3 Agent 并行
+            results = await self._phase1(intent, context)
+            context.update({f"{k}_data": v for k, v in results.items()})
 
-            # Step 3: 汇总 → Budget Agent
-            budget_context = self._merge_phase1_results(context, phase1_results)
-            budget_result = await self._execute_budget(budget_context)
+            # Phase 2: 行程生成
+            schedule_data = await self._phase2_schedule(context)
+            context["schedule_data"] = schedule_data
 
-            # Step 4: Schedule Agent
-            schedule_context = self._merge_budget_result(budget_context, budget_result)
-            schedule_result = await self._execute_schedule(schedule_context)
+            # Phase 3: 最终回答
+            sc = context.get("stream_callback")
+            answer = await self._phase3_answer(task, intent, results, schedule_data, sc)
 
-            # Step 5: 整合最终回答
-            final_answer = await self._generate_final_response(
-                task, intent, phase1_results, budget_result, schedule_result
-            )
-
-            elapsed = time.time() - start_time
-            self.logger.done("规划完成", {"elapsed": f"{elapsed:.1f}s"})
-            return AgentResult(
-                agent_name=self.name,
-                success=True,
-                data={
-                    "intent": intent,
-                    "weather": phase1_results.get("weather", {}),
-                    "attractions": phase1_results.get("attraction", {}),
-                    "hotels": phase1_results.get("hotel", {}),
-                    "traffic": phase1_results.get("route", {}),
-                    "route": phase1_results.get("route", {}),
-                    "search": phase1_results.get("search", {}),
-                    "recommendation": phase1_results.get("recommendation", {}),
-                    "budget": budget_result,
-                    "schedule": schedule_result,
-                    "final_answer": final_answer,
-                },
-                metadata={"elapsed_seconds": round(elapsed, 2)},
-            )
-
+            return AgentResult(agent_name=self.name, success=True, data={
+                "intent": intent, "weather": results.get("weather", {}),
+                "attractions": results.get("attraction", {}), "hotels": results.get("hotel", {}),
+                "search": results.get("search", {}), "recommendation": results.get("recommendation", {}),
+                "schedule": schedule_data, "final_answer": answer,
+            }, metadata={"elapsed_seconds": round(time.time() - t0, 2)})
         except Exception as e:
             self.logger.error("规划异常", e)
             return AgentResult(agent_name=self.name, success=False, error=str(e))
 
-    async def _analyze_intent(self, query: str) -> dict:
-        """Step 1: LLM 需求分析 → 提取结构化参数"""
-        self.logger.start("Step 1: 分析用户需求")
-        from datetime import date as _date
-        from ..llm.client import call_llm_json
-
-        today = _date.today()
-        system_prompt = (
-            f"你是一个旅行需求分析专家。今天是 {today.year}年{today.month}月{today.day}日（{_weekday_cn(today.weekday())}）。"
-            "从用户输入中提取旅行规划参数。如果用户未指定年份，默认为今年。\n\n"
-            "返回 JSON 格式：\n"
-            '{\n'
-            '  "destination": "目标城市",\n'
-            '  "origin": "出发城市（如有）",\n'
-            '  "dates": "YYYY-MM-DD~YYYY-MM-DD",\n'
-            '  "days": 天数(int),\n'
-            '  "budget": 预算(int, CNY),\n'
-            '  "travelers": 人数(int, 默认1),\n'
-            '  "interests": ["兴趣标签"],\n'
-            '  "area_preference": "偏好的住宿区域",\n'
-            '  "budget_per_night": 每晚酒店预算(int),\n'
-            '  "missing_info": ["缺少的关键信息"],\n'
-            '  "search_queries": ["需要联网搜索的问题"]\n'
-            '}\n\n'
-            '如果缺少关键信息（目的地、日期），在 missing_info 中列出追问。'
-        )
-
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": query},
-        ]
-
+    # ── Step 1: 意图分析 ──
+    async def _analyze_intent(self, query: str, mem: str = "") -> dict:
+        self.logger.start("Step 1: 意图分析")
+        from datetime import date; from ..llm.client import call_llm_json
+        today = date.today()
+        sp = f"今天是 {today.year}年{today.month}月{today.day}日（{_weekday_cn(today.weekday())}）。\n{mem}提取旅行参数。返回 JSON：{{\"destination\":\"\",\"origin\":\"\",\"dates\":\"YYYY-MM-DD~YYYY-MM-DD\",\"days\":5,\"budget\":0,\"travelers\":1,\"interests\":[],\"area_preference\":\"\",\"budget_per_night\":0,\"missing_info\":[],\"search_queries\":[]}}"
         try:
-            resp = call_llm_json(messages, temperature=0.3)
-            intent = json.loads(resp.choices[0].message.content)
-
-            # 补全默认值
-            intent.setdefault("days", 5)
-            intent.setdefault("travelers", 1)
-            intent.setdefault("interests", [])
-            intent.setdefault("search_queries", [])
-            intent.setdefault("missing_info", [])
-
-            # 日志记录提取的意图
-            self.logger.done("需求分析完成", {
-                "destination": intent.get("destination"),
-                "dates": intent.get("dates"),
-                "days": intent.get("days"),
-                "budget": intent.get("budget"),
-                "interests": intent.get("interests"),
-            })
-
-            # 生成默认搜索查询
-            dest = intent.get("destination", "")
-            if dest and not intent["search_queries"]:
-                intent["search_queries"] = [
-                    f"{dest}对中国游客签证政策",
-                    f"{dest}消费水平",
-                    f"{dest}旅行注意事项",
-                ]
-
-            # 从日期提取 check_in/check_out
-            dates = intent.get("dates", "")
-            if dates and "~" in dates:
-                parts = dates.split("~")
-                intent["check_in"] = parts[0].strip()
-                intent["check_out"] = parts[1].strip() if len(parts) > 1 else ""
-
+            r = call_llm_json([{"role":"system","content":sp},{"role":"user","content":query}], temperature=0.3)
+            intent = _extract_json(r.choices[0].message.content, {"error":"JSON解析失败"})
+            if "error" in intent: return intent
+            intent.setdefault("days",5); intent.setdefault("travelers",1); intent.setdefault("interests",[]); intent.setdefault("search_queries",[]); intent.setdefault("missing_info",[])
+            d = intent.get("destination","")
+            if d and not intent["search_queries"]: intent["search_queries"] = [f"{d}旅游攻略", f"{d}必去景点", f"{d}美食推荐"]
+            dates = intent.get("dates","")
+            if "~" in dates:
+                p = dates.split("~"); intent["check_in"] = p[0].strip(); intent["check_out"] = p[1].strip() if len(p)>1 else ""
+            self.logger.done("意图分析完成", {"dest":d,"days":intent.get("days")})
             return intent
+        except Exception as e: return {"error": f"意图分析失败: {e}"}
 
-        except Exception as e:
-            return {"error": f"需求分析失败: {e}"}
+    # ── Step 2: 3 Agent 并行查询 ──
+    async def _phase1(self, intent: dict, ctx: dict) -> dict:
+        self.logger.start("Phase 1: 3 Agent 并行查询")
+        ag = self._get_agents(); d = intent.get("destination","")
+        total_budget = intent.get("budget", 0) or 0
+        days = intent.get("days", 5) or 5
+        bpn = intent.get("budget_per_night", 0) or 0
+        # 默认每晚预算 = 总预算/天数/2（住宿约占一半）
+        if not bpn and total_budget > 0:
+            bpn = total_budget // days // 2
+        # 默认区域 = 目的地本身
+        area = intent.get("area_preference", "") or d
 
-    async def _execute_phase1(self, intent: dict, context: dict) -> dict[str, AgentResult]:
-        """Step 2: 并行执行第一波 Agent"""
-        self.logger.start("Step 2: 并行查询天气/景点/酒店/航班/搜索")
-        agents = self._get_sub_agents()
-        dest = intent.get("destination", "")
-        dates = intent.get("dates", "")
-        days = intent.get("days", 5)
-        origin = intent.get("origin", "")
+        shared = {"destination":d,"dates":intent.get("dates",""),"interests":intent.get("interests",[]),
+                  "check_in":intent.get("check_in",""),"check_out":intent.get("check_out",""),
+                  "area_preference":area,"budget_per_night":bpn}
 
-        # 构建各 Agent 的 context
-        tasks = {}
-
-        # Weather Agent
-        if dest:
-            tasks["weather"] = agents["weather"].run(
-                f"查询{dest}天气",
-                {"destination": dest, "dates": dates}
-            )
-
-        # Attraction Agent
-        if dest:
-            tasks["attraction"] = agents["attraction"].run(
-                f"搜索{dest}景点美食",
-                {
-                    "destination": dest,
-                    "interests": intent.get("interests", []),
-                    "center": intent.get("area_preference", dest),
-                }
-            )
-
-        # Hotel Agent
-        if dest:
-            tasks["hotel"] = agents["hotel"].run(
-                f"搜索{dest}酒店",
-                {
-                    "destination": dest,
-                    "check_in": intent.get("check_in", ""),
-                    "check_out": intent.get("check_out", ""),
-                    "area": intent.get("area_preference", ""),
-                    "budget_per_night": intent.get("budget_per_night", 0),
-                }
-            )
-
-        # Route Agent (如果有出发地)
-        if origin and dest:
-            tasks["route"] = agents["route"].run(
-                f"查询{origin}到{dest}航班",
-                {
-                    "origin": origin,
-                    "destination": dest,
-                    "date": intent.get("check_in", ""),
-                    "route_type": "flight",
-                }
-            )
-
-        # Search Agent
+        tasks = {
+            "weather": ("weather", ag["weather"].run(f"查询{d}天气", shared)),
+            "hotel": ("hotel", ag["hotel"].run(f"搜索{d}酒店", shared)),
+            "attraction": ("attraction", ag["attraction"].run(f"搜索{d}景点", shared)),
+            "recommendation": ("recommendation", self._run_skill("knowledge_query", {"topic":f"{d}旅行穿衣/文化/安全/打包建议","extra_context":f"目的地:{d},日期:{intent.get('dates','')}"})),
+        }
+        # 联网搜索由 Planner 直接调 skill
         if intent.get("search_queries"):
-            tasks["search"] = agents["search"].run(
-                f"搜索{dest}相关信息",
-                {
-                    "queries": intent["search_queries"],
-                    "destination": dest,
-                }
-            )
+            for q in intent["search_queries"][:3]:
+                tasks[f"search_{q[:20]}"] = ("search", self._run_skill("knowledge_query",
+                    {"topic": q, "extra_context": f"目的地: {d}"}))
 
-        # Recommendation Agent
-        if dest:
-            tasks["recommendation"] = agents["recommendation"].run(
-                f"为{dest}提供旅行建议",
-                {
-                    "destination": dest,
-                    "dates": dates,
-                }
-            )
-
-        # 并行执行（每任务 60s 超时保底）
         results = {}
+        async def _do(name, coro, t=60):
+            try: return name, await asyncio.wait_for(coro, timeout=t)
+            except asyncio.TimeoutError: return name, AgentResult(agent_name=name, success=False, error="超时")
+            except Exception as e: return name, AgentResult(agent_name=name, success=False, error=str(e))
 
-        async def _run_with_timeout(name, coro, timeout=60):
-            try:
-                return name, await asyncio.wait_for(coro, timeout=timeout)
-            except asyncio.TimeoutError:
-                self.logger.info(f"{name} 超时 ({timeout}s)，返回降级结果")
-                return name, AgentResult(agent_name=name, success=False, error="执行超时")
-            except Exception as e:
-                return name, AgentResult(agent_name=name, success=False, error=str(e))
+        gathered = await asyncio.gather(*[_do(n, c) for n, c in tasks.values()], return_exceptions=True)
+        for item in gathered:
+            if isinstance(item, tuple) and len(item) == 2:
+                n, r = item; results[n] = r.data if isinstance(r, AgentResult) and r.success and r.data else r
 
-        if tasks:
-            gathered = await asyncio.gather(
-                *[_run_with_timeout(name, coro) for name, coro in tasks.items()],
-                return_exceptions=True,
-            )
-            gathered = [r for _, r in gathered]
-            for (name, _), result in zip(tasks.items(), gathered):
-                if isinstance(result, Exception):
-                    results[name] = AgentResult(agent_name=name, success=False, error=str(result))
-                else:
-                    results[name] = result
-
-        # 汇总 Phase 1 结果摘要
-        summary = {}
-        for name, r in results.items():
-            summary[name] = {"success": r.success}
-            if r.success and r.data:
-                summary[name]["data_keys"] = list(r.data.keys()) if isinstance(r.data, dict) else type(r.data).__name__
-            elif not r.success:
-                summary[name]["error"] = r.error
-        self.logger.done("Phase 1 完成", summary)
-
+        self.logger.done("Phase 1 完成", {k: "ok" for k in results})
         return results
 
-    def _merge_phase1_results(self, context: dict, results: dict[str, AgentResult]) -> dict:
-        """汇总第一波结果，合并到上下文中。"""
-        merged = dict(context)
+    async def _run_skill(self, name: str, args: dict) -> AgentResult:
+        try: d = await self.execute_skill(name, args, {}); return AgentResult(agent_name="planner", success=True, data=d)
+        except Exception as e: return AgentResult(agent_name="planner", success=False, error=str(e))
 
-        for agent_name, result in results.items():
-            if result.success and result.data:
-                merged[f"{agent_name}_data"] = result.data
+    # ── Step 3: 行程生成 ──
+    async def _phase2_schedule(self, ctx: dict) -> dict:
+        dest = ctx.get("destination",""); origin = ctx.get("origin",""); dates = ctx.get("dates","")
+        interests = ctx.get("interests",[]); stream_cb = ctx.get("stream_callback")
+        weather = ctx.get("weather_data",{}); attractions = ctx.get("attraction_data",{})
+        hotel = ctx.get("hotel_data",{})
+        if not dest or not dates: return {}
 
-        return merged
+        day_list = _build_day_list(dates); total = len(day_list)
+        # 从 weather_data 中提取 forecasts（兼容 weather_current/forecast 嵌套）
+        ws = ""
+        wf_data = weather.get("weather_forecast", weather) if isinstance(weather, dict) else {}
+        if isinstance(wf_data, dict):
+            forecasts = wf_data.get("forecasts", [])
+            if forecasts and isinstance(forecasts, list):
+                parts = []
+                for f in forecasts[:7]:
+                    if isinstance(f, dict):
+                        d = f.get("date",""); dw = f.get("dayweather",""); dt = f.get("daytemp","")
+                        nw = f.get("nightweather",""); nt = f.get("nighttemp","")
+                        parts.append(f"{d}: {dw}/{nw} {dt}~{nt}°C")
+                ws = "; ".join(parts) if parts else ""
+            if not ws:
+                ws = wf_data.get("summary", "") or ""
+        if not ws or '{"error"' in str(ws):
+            ws = "天气暂不可用"
+        ws = ws[:300] if ws else "暂无"
+        at = json.dumps(attractions, ensure_ascii=False)[:1000] if attractions else "暂无"
+        its = ", ".join(interests) if interests else ""
 
-    async def _execute_budget(self, context: dict) -> AgentResult:
-        """Step 3: 执行预算汇总。"""
-        self.logger.start("Step 3: 汇总预算")
-        agents = self._get_sub_agents()
+        if total <= 1:
+            r = await self._gen_day(dest, origin, day_list[0], total, ws, at, its, "")
+            return {"days": [r]} if r else {}
 
-        budget_context = {
-            "destination": context.get("destination", ""),
-            "days": context.get("days", 5),
-            "travelers": context.get("travelers", 1),
-            "total_budget": context.get("budget", 0),
-            "flight_data": context.get("route_data", context.get("traffic_data", {})),
-            "hotel_data": context.get("hotel_data", {}),
-            "preferences": ", ".join(context.get("interests", [])),
-        }
+        # 概况规划
+        pc = ""
+        try:
+            from ..llm.client import call_llm_json
+            resp = call_llm_json([
+                {"role":"system","content":"为多日行程分配每日主题和节奏。返回: {\"plan\":[{\"day\":1,\"theme\":\"\",\"focus\":\"\",\"pace\":\"轻松/适中/紧凑\"}]}"},
+                {"role":"user","content":f"{dest}{total}天|兴趣:{its}\n天气:{ws}\n景点:{at[:800]}\n要求:主题不同,节奏有张有弛。"}], temperature=0.3)
+            p = json.loads(resp.choices[0].message.content)
+            pc = "整体规划:\n"+"\n".join(f"  Day{x['day']}:{x.get('theme','')}({x.get('pace','适中')})-{x.get('focus','')}" for x in p.get("plan",[]))
+            if stream_cb: stream_cb("\n## 概况规划完成\n")
+        except Exception: pass
 
-        result = await agents["budget"].run("汇总预算", budget_context)
-        if result.success and isinstance(result.data, dict):
-            self.logger.done("预算汇总完成", result.data.get("budget_summary"))
-        else:
-            self.logger.error("预算汇总失败", result.error)
-        return result
+        # 逐天串行
+        all_days, prev = {}, pc
+        for d in day_list:
+            r = await self._gen_day(dest, origin, d, total, ws, at, its, prev)
+            if r:
+                prev += f" 第{d['day_index']+1}天:" + json.dumps(r, ensure_ascii=False)[:200]
+                all_days[d["day_index"]] = r
+                if stream_cb: stream_cb(f"\n\n## Day {d['day_index']+1} 已生成\n")
 
-    def _merge_budget_result(self, context: dict, budget_result: AgentResult) -> dict:
-        """合并预算结果到上下文中。"""
-        merged = dict(context)
-        if budget_result.success and budget_result.data:
-            merged["budget_data"] = budget_result.data
-        return merged
+        sorted_days = [all_days[i] for i in sorted(all_days.keys())]
+        warns = []
+        try: warns = await _verify_distances(dest, sorted_days)
+        except Exception: pass
+        self.logger.done("行程生成完成", {"days":len(sorted_days)})
+        return {"destination":dest,"dates":dates,"days":sorted_days,"distance_warnings":warns}
 
-    async def _execute_schedule(self, context: dict) -> AgentResult:
-        """Step 4: 执行行程生成。"""
-        self.logger.start("Step 4: 生成每日行程")
-        agents = self._get_sub_agents()
+    async def _gen_day(self, dest, origin, di, total, weather, attractions, interests, prev):
+        zone = _zone_hint(di["day_index"], total, dest)
+        r = await self.execute_skill("itinerary_generate", {
+            "destination":dest,"origin":origin,"dates":f"{di['date']}~{di['date']}",
+            "weather_data":weather,"attractions":attractions,"interests":interests,
+            "single_day":True,"zone_hint":zone,"previous_days":prev[:500] if prev else "",
+            "day_of_week":di.get("day_of_week",""),
+        }, {})
+        return r.get("days",[{}])[0] if isinstance(r,dict) and "days" in r else r
 
-        schedule_context = {
-            "destination": context.get("destination", ""),
-            "dates": context.get("dates", ""),
-            "interests": context.get("interests", []),
-            "weather_data": context.get("weather_data", {}),
-            "attraction_data": context.get("attraction_data", {}),
-            "hotel_data": context.get("hotel_data", {}),
-            "budget_data": context.get("budget_data", {}),
-        }
+    # ── Step 4: 最终回答 ──
+    async def _phase3_answer(self, query, intent, results, schedule, stream_cb=None) -> str:
+        from ..llm.client import call_llm_stream, call_llm
+        d = intent.get("destination",""); o = intent.get("origin","")
+        dates = intent.get("dates",""); days = intent.get("days",5)
+        b = intent.get("budget",0); its = intent.get("interests",[])
 
-        result = await agents["schedule"].run("生成行程", schedule_context)
-        if result.success:
-            self.logger.done("行程生成完成")
-        else:
-            self.logger.error("行程生成失败", result.error)
-        return result
+        def _s(data, n=500):
+            if data is None: return "暂无"
+            if hasattr(data,'data') and data.data is not None: data = data.data
+            if isinstance(data,str): return data[:n]
+            if isinstance(data,dict):
+                if "error" in data and len(data)<=2: return "暂无"
+                return json.dumps(data,ensure_ascii=False)[:n]
+            return str(data)[:n]
 
-    async def _generate_final_response(
-        self,
-        query: str,
-        intent: dict,
-        phase1_results: dict,
-        budget_result: AgentResult,
-        schedule_result: AgentResult,
-    ) -> str:
-        """Step 5: 整合最终回答"""
-        from ..llm.client import call_llm
+        wt=_s(results.get("weather"),400); pt=_s(results.get("attraction"),600)
+        ht=_s(results.get("hotel"),500); st=_s(results.get("search"),600)
+        rt=_s(results.get("recommendation"),500); sch=_s(schedule,2000)
 
-        dest = intent.get("destination", "未知")
-        origin = intent.get("origin", "")
-        dates = intent.get("dates", "未知")
-        days = intent.get("days", 5)
-        budget = intent.get("budget", 0)
-        interests = intent.get("interests", [])
+        if isinstance(schedule,dict) and schedule.get("distance_warnings"):
+            sch += "\n\n[距离警告]\n"+"\n\n".join(schedule["distance_warnings"])
 
-        def _clean_for_prompt(data, max_chars=600):
-            """安全提取数据，过滤 error，限制长度。"""
-            if data is None:
-                return "暂无数据"
-            # 提取 AgentResult.data
-            if hasattr(data, 'data') and data.data is not None:
-                data = data.data
-            if isinstance(data, dict):
-                # 过滤纯 error 数据
-                if "error" in data and len(data) <= 2:
-                    return "暂无数据"
-                # 递归清理子字段中的 error JSON
-                cleaned = {}
-                for k, v in data.items():
-                    if isinstance(v, dict) and "error" in v and len(v) <= 2:
-                        cleaned[k] = "暂无数据"
-                    elif isinstance(v, str) and '{"error"' in v:
-                        cleaned[k] = "暂无数据"
-                    else:
-                        cleaned[k] = v
-                s = json.dumps(cleaned, ensure_ascii=False)
-            elif isinstance(data, str):
-                s = data
-            else:
-                s = str(data)
-            return s[:max_chars]
-
-        # 收集并压缩各数据源
-        weather_text = _clean_for_prompt(phase1_results.get("weather"), 400)
-        attraction_text = _clean_for_prompt(phase1_results.get("attraction"), 600)
-        hotel_text = _clean_for_prompt(phase1_results.get("hotel"), 500)
-        route_text = _clean_for_prompt(phase1_results.get("route"), 400)
-        search_text = _clean_for_prompt(phase1_results.get("search"), 800)
-        rec_text = _clean_for_prompt(phase1_results.get("recommendation"), 600)
-        budget_text = _clean_for_prompt(budget_result, 500)
-        schedule_text = _clean_for_prompt(schedule_result, 2000)
-
-        user_prompt = (
-            f"用户需求：{query}\n"
-            f"出发地：{origin} | 目的地：{dest} | 日期：{dates} | {days}天 | 预算：{budget}元\n"
-            f"兴趣爱好：{', '.join(interests)}\n\n"
-            f"=== 天气 ===\n{weather_text}\n\n"
-            f"=== 景点 ===\n{attraction_text}\n\n"
-            f"=== 酒店 ===\n{hotel_text}\n\n"
-            f"=== 交通 ===\n{route_text}\n\n"
-            f"=== 搜索参考 ===\n{search_text}\n\n"
-            f"=== 旅行建议 ===\n{rec_text}\n\n"
-            f"=== 预算 ===\n{budget_text}\n\n"
-            f"=== 行程草稿 ===\n{schedule_text}\n\n"
-            f"请基于以上数据，生成一份简洁实用的{dest}{days}天旅行攻略。"
-            f"用户偏好：{', '.join(interests)}。用 Markdown，直接给内容，不要反问。"
-            f"数据缺失之处诚实说明即可，不超过 2000 字。"
-        )
-
-        # 硬限制 prompt 长度
-        if len(user_prompt) > 4000:
-            user_prompt = user_prompt[:4000] + "\n... (已截断)"
+        up = (f"用户需求：{query}\n出发地：{o}|目的地：{d}|日期：{dates}|{days}天"
+              +(f"|预算：{b}元" if b else "")+f"\n兴趣：{', '.join(its)}\n\n"
+              f"天气：{wt}\n景点：{pt}\n酒店：{ht}\n搜索：{st}\n建议：{rt}\n行程：{sch}\n\n"
+              f"生成一份简洁实用的{d}{days}天旅行攻略。Markdown，不超过2000字。")
+        if len(up) > 4000: up = up[:4000]+"\n...(截断)"
 
         try:
-            resp = call_llm([
-                {"role": "system", "content": "你是专业旅行规划师。请基于提供的真实数据生成旅行攻略。使用 Markdown 格式。不要输出问句或模板，直接给完整内容。"},
-                {"role": "user", "content": user_prompt},
-            ], temperature=0.3)
-            return resp.choices[0].message.content
-            return resp.choices[0].message.content
-        except Exception as e:
-            return f"旅行计划生成中遇到问题: {e}\n\n已收集的数据已就绪，请稍后重试。"
+            if stream_cb:
+                full = ""
+                for chunk in call_llm_stream([{"role":"system","content":"你是旅行规划师。基于数据生成攻略。Markdown格式。"},{"role":"user","content":up}], temperature=0.3):
+                    full += chunk; stream_cb(chunk)
+                return full
+            r = call_llm([{"role":"system","content":"你是旅行规划师。基于数据生成攻略。Markdown。"},{"role":"user","content":up}], temperature=0.3)
+            return r.choices[0].message.content
+        except Exception as e: return f"生成失败: {e}\n\n数据已就绪。"
 
-
-# ============================================================
-# 便利函数：创建并运行 Planner
-# ============================================================
 
 async def plan_travel(query: str, llm_client=None, mcp_manager=None) -> AgentResult:
-    """快捷入口 — 输入自然语言，返回完整旅行计划。
-
-    Args:
-        query: 用户查询字符串。
-        llm_client: LLM 客户端实例。
-        mcp_manager: MCP 管理器实例。
-
-    Returns:
-        Agent 执行结果。
-    """
-    planner = PlannerAgent(llm_client=llm_client, mcp_manager=mcp_manager)
-    return await planner.run(query)
+    return await PlannerAgent(llm_client=llm_client, mcp_manager=mcp_manager).run(query)
 
 
 def plan_travel_sync(query: str, llm_client=None, mcp_manager=None) -> AgentResult:
-    """同步包装器 — 用于 Streamlit。
-
-    Args:
-        query: 用户查询字符串。
-        llm_client: LLM 客户端实例。
-        mcp_manager: MCP 管理器实例。
-
-    Returns:
-        Agent 执行结果。
-    """
     return asyncio.run(plan_travel(query, llm_client, mcp_manager))

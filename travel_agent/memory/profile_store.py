@@ -1,291 +1,124 @@
 # memory/profile_store.py
-# SQLite 持久化存储层
+# PostgreSQL 持久化存储层（SQLite 降级）— 仅 users + user_memories
 
 import json
 import os
-import sqlite3
 from datetime import datetime
 from typing import Optional
 
+from sqlalchemy import create_engine, text
+
+
+def _build_engine(db_url: str = ""):
+    """优先 PostgreSQL（连接池 5-10），其次本地 SQLite（WAL 模式）。"""
+    if db_url and db_url.startswith("postgresql"):
+        return create_engine(db_url, pool_size=5, max_overflow=10,
+                             pool_pre_ping=True, pool_recycle=3600)
+    sqlite_path = db_url or os.path.join(os.path.dirname(__file__), "user_profiles.db")
+    return create_engine(f"sqlite:///{sqlite_path}", connect_args={"check_same_thread": False})
+
+
+def _wal_for_sqlite(engine):
+    """SQLite 引擎启用 WAL 模式。"""
+    if engine.url.get_backend_name() == "sqlite":
+        with engine.connect() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.commit()
+
 
 class ProfileStore:
-    """SQLite 持久化存储，管理用户画像和查询历史"""
+    """持久化存储 — 用户认证 + 偏好记忆。"""
 
     def __init__(self, db_path: Optional[str] = None):
-        if db_path is None:
-            db_path = os.path.join(os.path.dirname(__file__), "user_profiles.db")
-        self.db_path = db_path
+        from ..config import DATABASE_URL
+        db_url = db_path or DATABASE_URL
+        self.engine = _build_engine(db_url)
+        _wal_for_sqlite(self.engine)
         self._init_db()
 
-    def _get_conn(self) -> sqlite3.Connection:
-        """获取 SQLite 数据库连接。"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
-
     def _init_db(self) -> None:
-        """初始化数据库表结构。"""
-        with self._get_conn() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS user_profiles (
-                    user_id TEXT PRIMARY KEY,
-                    preferences_json TEXT DEFAULT '{}',
-                    profile_text TEXT DEFAULT '',
-                    total_queries INTEGER DEFAULT 0,
-                    last_city TEXT DEFAULT '',
-                    created_at TEXT,
-                    updated_at TEXT
+        with self.engine.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL, created_at TEXT
                 )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS query_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id TEXT,
-                    query TEXT,
-                    answer TEXT,
-                    city TEXT DEFAULT '',
-                    metrics TEXT DEFAULT '[]',
-                    timestamp TEXT
-                )
-            """)
-            conn.execute("""
+            """))
+            conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS user_memories (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id TEXT NOT NULL,
-                    memory_key TEXT NOT NULL,
-                    memory_value TEXT NOT NULL,
-                    memory_type TEXT DEFAULT 'general',
-                    importance INTEGER DEFAULT 1,
-                    created_at TEXT,
-                    updated_at TEXT,
+                    id INTEGER PRIMARY KEY,
+                    user_id TEXT NOT NULL, memory_key TEXT NOT NULL,
+                    memory_value TEXT NOT NULL, memory_type TEXT DEFAULT 'general',
+                    importance INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT,
                     UNIQUE(user_id, memory_key)
                 )
-            """)
-            conn.commit()
+            """))
+            if self.engine.url.get_backend_name() == "postgresql":
+                conn.execute(text(
+                    "SELECT setval(pg_get_serial_sequence('user_memories', 'id'), "
+                    "COALESCE((SELECT MAX(id) FROM user_memories), 1))"
+                ))
 
-    # ---- 用户画像 ----
-
-    def load_profile(self, user_id: str) -> dict:
-        """加载用户画像，首次返回默认空数据"""
-        with self._get_conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM user_profiles WHERE user_id = ?", (user_id,)
-            ).fetchone()
-
-        if row is None:
-            return {
-                "user_id": user_id,
-                "preferences_json": "{}",
-                "profile_text": "",
-                "total_queries": 0,
-                "last_city": "",
-                "created_at": "",
-                "updated_at": "",
-            }
-
-        return {
-            "user_id": row["user_id"],
-            "preferences_json": row["preferences_json"],
-            "profile_text": row["profile_text"],
-            "total_queries": row["total_queries"],
-            "last_city": row["last_city"],
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-
-    def save_profile(self, user_id: str, preferences: dict, profile_text: str = "",
-                     last_city: str = "") -> None:
-        """保存/更新用户画像"""
+    # ---- 认证 ----
+    def register_user(self, username: str, password_hash: str) -> Optional[str]:
+        import uuid
+        user_id = uuid.uuid4().hex[:16]
         now = datetime.now().isoformat()
-        preferences_json = json.dumps(preferences, ensure_ascii=False)
-        total_queries = preferences.get("query_count", 0)
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO users (user_id, username, password_hash, created_at) "
+                    "VALUES (:uid, :un, :ph, :now)"
+                ), {"uid": user_id, "un": username, "ph": password_hash, "now": now})
+            return user_id
+        except Exception:
+            return None
 
-        with self._get_conn() as conn:
-            existing = conn.execute(
-                "SELECT user_id, created_at FROM user_profiles WHERE user_id = ?",
-                (user_id,)
-            ).fetchone()
+    def authenticate_user(self, username: str) -> Optional[dict]:
+        with self.engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT user_id, password_hash FROM users WHERE username = :un"
+            ), {"un": username}).mappings().fetchone()
+        return dict(row) if row else None
 
-            if existing:
-                conn.execute("""
-                    UPDATE user_profiles
-                    SET preferences_json = ?, profile_text = ?,
-                        total_queries = ?, last_city = ?, updated_at = ?
-                    WHERE user_id = ?
-                """, (preferences_json, profile_text, total_queries, last_city, now, user_id))
-            else:
-                conn.execute("""
-                    INSERT INTO user_profiles
-                        (user_id, preferences_json, profile_text, total_queries,
-                         last_city, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (user_id, preferences_json, profile_text, total_queries,
-                      last_city, now, now))
-            conn.commit()
-
-    def save_profile_text(self, user_id: str, profile_text: str):
-        """仅更新画像文本"""
-        now = datetime.now().isoformat()
-        with self._get_conn() as conn:
-            conn.execute("""
-                UPDATE user_profiles
-                SET profile_text = ?, updated_at = ?
-                WHERE user_id = ?
-            """, (profile_text, now, user_id))
-            conn.commit()
-
-    # ---- 查询历史 ----
-
-    def add_query(self, user_id: str, query: str, answer: str = "",
-                  city: str = "", metrics: list = None):
-        """记录一条查询到历史"""
-        now = datetime.now().isoformat()
-        metrics_json = json.dumps(metrics if metrics else [], ensure_ascii=False)
-
-        with self._get_conn() as conn:
-            conn.execute("""
-                INSERT INTO query_history (user_id, query, answer, city, metrics, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (user_id, query, answer, city, metrics_json, now))
-            conn.commit()
-
-    def get_recent_queries(self, user_id: str, limit: int = 50) -> list:
-        """获取最近 N 条查询记录"""
-        with self._get_conn() as conn:
-            rows = conn.execute(
-                "SELECT query, answer, city, metrics, timestamp "
-                "FROM query_history WHERE user_id = ? "
-                "ORDER BY id DESC LIMIT ?",
-                (user_id, limit)
-            ).fetchall()
-
-        return [dict(row) for row in reversed(rows)]
-
-    def get_query_count(self, user_id: str) -> int:
-        """获取用户总查询数"""
-        with self._get_conn() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM query_history WHERE user_id = ?",
-                (user_id,)
-            ).fetchone()
-            return row["cnt"] if row else 0
-
-    def get_queries_since(self, user_id: str, since_timestamp: str) -> int:
-        """获取自某个时间点以来的新查询数量"""
-        with self._get_conn() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM query_history "
-                "WHERE user_id = ? AND timestamp > ?",
-                (user_id, since_timestamp)
-            ).fetchone()
-            return row["cnt"] if row else 0
-
-    # ---- 用户记忆 (user_memories) ----
-
+    # ---- 用户偏好记忆 ----
     def save_memory(self, user_id: str, memory_key: str, memory_value: str,
                     memory_type: str = "general", importance: int = 1):
-        """保存一条用户记忆（长期记忆）
-
-        Args:
-            user_id: 用户ID
-            memory_key: 记忆键（如 "preferred_cities", "travel_style"）
-            memory_value: 记忆值
-            memory_type: 记忆类型（general/preference/constraint/note）
-            importance: 重要程度 1-5
-        """
         now = datetime.now().isoformat()
-        with self._get_conn() as conn:
-            conn.execute("""
+        with self.engine.begin() as conn:
+            conn.execute(text("""
                 INSERT INTO user_memories (user_id, memory_key, memory_value,
                     memory_type, importance, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (:uid, :mk, :mv, :mt, :imp, :now, :now)
                 ON CONFLICT(user_id, memory_key) DO UPDATE SET
                     memory_value = excluded.memory_value,
                     memory_type = excluded.memory_type,
                     importance = excluded.importance,
                     updated_at = excluded.updated_at
-            """, (user_id, memory_key, memory_value, memory_type, importance, now, now))
-            conn.commit()
+            """), {"uid": user_id, "mk": memory_key, "mv": memory_value,
+                   "mt": memory_type, "imp": importance, "now": now})
 
     def search_memory(self, user_id: str, keyword: str = None,
                       memory_type: str = None, min_importance: int = 0) -> list[dict]:
-        """搜索用户记忆
-
-        Args:
-            user_id: 用户ID
-            keyword: 搜索关键词（在 memory_key 和 memory_value 中模糊匹配）
-            memory_type: 筛选记忆类型
-            min_importance: 最低重要度
-
-        Returns:
-            匹配的记忆列表
-        """
-        with self._get_conn() as conn:
-            query = "SELECT * FROM user_memories WHERE user_id = ?"
-            params = [user_id]
-
-            if keyword:
-                query += " AND (memory_key LIKE ? OR memory_value LIKE ?)"
-                params.extend([f"%{keyword}%", f"%{keyword}%"])
-
-            if memory_type:
-                query += " AND memory_type = ?"
-                params.append(memory_type)
-
-            if min_importance > 0:
-                query += " AND importance >= ?"
-                params.append(min_importance)
-
-            query += " ORDER BY importance DESC, updated_at DESC"
-
-            rows = conn.execute(query, params).fetchall()
-            return [dict(row) for row in rows]
-
-    def update_memory(self, user_id: str, memory_key: str,
-                      memory_value: str = None, importance: int = None,
-                      memory_type: str = None):
-        """更新一条记忆的部分字段
-
-        Args:
-            user_id: 用户ID
-            memory_key: 记忆键
-            memory_value: 新的记忆值（可选）
-            importance: 新的重要度（可选）
-            memory_type: 新的记忆类型（可选）
-        """
-        now = datetime.now().isoformat()
-        with self._get_conn() as conn:
-            updates = ["updated_at = ?"]
-            params = [now]
-
-            if memory_value is not None:
-                updates.append("memory_value = ?")
-                params.append(memory_value)
-            if importance is not None:
-                updates.append("importance = ?")
-                params.append(importance)
-            if memory_type is not None:
-                updates.append("memory_type = ?")
-                params.append(memory_type)
-
-            params.extend([user_id, memory_key])
-            conn.execute(
-                f"UPDATE user_memories SET {', '.join(updates)} "
-                f"WHERE user_id = ? AND memory_key = ?",
-                params
-            )
-            conn.commit()
+        parts = ["SELECT * FROM user_memories WHERE user_id = :uid"]
+        params = {"uid": user_id}
+        if keyword:
+            parts.append("AND (memory_key LIKE :kw OR memory_value LIKE :kw)")
+            params["kw"] = f"%{keyword}%"
+        if memory_type:
+            parts.append("AND memory_type = :mt"); params["mt"] = memory_type
+        if min_importance > 0:
+            parts.append("AND importance >= :mi"); params["mi"] = min_importance
+        parts.append("ORDER BY importance DESC, updated_at DESC")
+        with self.engine.connect() as conn:
+            rows = conn.execute(text(" ".join(parts)), params).mappings().fetchall()
+        return [dict(r) for r in rows]
 
     def get_all_memories(self, user_id: str) -> list[dict]:
-        """获取用户的所有记忆，按重要性排序"""
         return self.search_memory(user_id)
 
     def delete_memory(self, user_id: str, memory_key: str):
-        """删除一条记忆"""
-        with self._get_conn() as conn:
-            conn.execute(
-                "DELETE FROM user_memories WHERE user_id = ? AND memory_key = ?",
-                (user_id, memory_key)
-            )
-            conn.commit()
+        with self.engine.begin() as conn:
+            conn.execute(text(
+                "DELETE FROM user_memories WHERE user_id = :uid AND memory_key = :mk"
+            ), {"uid": user_id, "mk": memory_key})

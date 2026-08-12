@@ -27,6 +27,7 @@ class MCPClientManager:
     """管理 MCP Client 的连接和工具调用"""
 
     def __init__(self, enabled_servers: Optional[list[str]] = None):
+        """初始化并存储启用的服务器白名单、会话字典、传输上下文和失败集合。"""
         self._enabled = enabled_servers
         self._sessions: dict[str, Any] = {}
         self._transports: dict[str, tuple] = {}

@@ -1,15 +1,27 @@
 # travel_agent 依赖
 # 核心
 openai>=2.0
-streamlit>=1.50
 requests>=2.32
+
+# Web 框架 (FastAPI + SSE)
+fastapi>=0.115
+uvicorn>=0.30
+sse-starlette>=2.0
 
 # MCP 框架
 mcp>=1.0
 
-# 向量检索 (RAG)
-chromadb>=1.5
-sentence-transformers>=5.0
+# 数据库 (PostgreSQL 主存储 + SQLAlchemy)
+sqlalchemy>=2.0
+psycopg2-binary>=2.9
+
+# 缓存 (Redis, 可选)
+redis>=5.0
 
 # 工具
 python-dotenv>=1.0
+
+# 认证 (JWT + bcrypt)
+PyJWT>=2.9
+passlib>=1.7
+bcrypt>=4.0

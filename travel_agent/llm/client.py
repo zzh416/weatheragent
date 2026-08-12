@@ -1,8 +1,8 @@
 # travel_agent/llm/client.py
 """LLM 客户端 — 统一封装 Qwen-Plus 调用（含日志）"""
 
-import os
 import time
+import threading
 from typing import Optional
 from openai import OpenAI
 
@@ -10,6 +10,9 @@ from ..config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 
 # 全局客户端单例
 _client: OpenAI = None
+
+# 并发限流：最多 3 个 LLM 调用同时进行，防止触发 API 限流
+_llm_semaphore = threading.Semaphore(7)
 
 
 def get_client() -> OpenAI:
@@ -74,24 +77,31 @@ def call_llm(
     messages: list[dict],
     temperature: float = 0.3,
     model: Optional[str] = None,
+    stream: bool = False,
 ):
-    """纯文本 LLM 调用（不带工具）
-
-    Returns:
-        OpenAI ChatCompletion 响应对象。
-    """
+    """纯文本 LLM 调用（不带工具）。stream=True 返回生成器。"""
     from ..utils.logger import get_logger
     logger = get_logger("LLM")
 
     _log_llm("call_llm", messages, temperature)
     t0 = time.time()
 
-    client = get_client()
-    resp = client.chat.completions.create(
-        model=model or LLM_MODEL,
-        messages=messages,
-        temperature=temperature,
-    )
+    with _llm_semaphore:
+        client = get_client()
+        resp = client.chat.completions.create(
+            model=model or LLM_MODEL,
+            messages=messages,
+            temperature=temperature,
+            stream=stream,
+        )
+
+    if stream:
+        def _chunk_generator():
+            for chunk in resp:
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    yield delta.content
+        return _chunk_generator()
 
     elapsed = time.time() - t0
     content = ""
@@ -103,6 +113,11 @@ def call_llm(
     logger.data("LLM 回复", content[:500] if content else "(empty)")
 
     return resp
+
+
+def call_llm_stream(messages: list[dict], temperature: float = 0.3, model: Optional[str] = None):
+    """流式 LLM 调用 — 返回逐 chunk 生成器。"""
+    return call_llm(messages, temperature, model, stream=True)
 
 
 def call_llm_with_tools(
@@ -124,14 +139,15 @@ def call_llm_with_tools(
     _log_llm(f"call_llm_with_tools", messages, temperature, tools=tool_names)
     t0 = time.time()
 
-    client = get_client()
-    resp = client.chat.completions.create(
-        model=model or LLM_MODEL,
-        messages=messages,
-        tools=tools,
-        tool_choice=tool_choice,
-        temperature=temperature,
-    )
+    with _llm_semaphore:
+        client = get_client()
+        resp = client.chat.completions.create(
+            model=model or LLM_MODEL,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+        )
 
     elapsed = time.time() - t0
     _log_llm_result("call_llm_with_tools", elapsed, resp)
@@ -155,13 +171,14 @@ def call_llm_json(
     _log_llm("call_llm_json", messages, temperature)
     t0 = time.time()
 
-    client = get_client()
-    resp = client.chat.completions.create(
-        model=model or LLM_MODEL,
-        messages=messages,
-        temperature=temperature,
-        response_format={"type": "json_object"},
-    )
+    with _llm_semaphore:
+        client = get_client()
+        resp = client.chat.completions.create(
+            model=model or LLM_MODEL,
+            messages=messages,
+            temperature=temperature,
+            response_format={"type": "json_object"},
+        )
 
     elapsed = time.time() - t0
     try:
