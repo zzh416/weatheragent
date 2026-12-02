@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from ..schema.response import StandardResponse
 from ..skills.loader import SkillLoader
 from ..utils.logger import AgentLogger
 
@@ -33,9 +34,8 @@ class AgentResult:
             "sources": self.sources,
         }
 
-    def to_standard_response(self) -> "StandardResponse":
+    def to_standard_response(self) -> StandardResponse:
         """转为统一响应格式"""
-        from ..schema.response import StandardResponse
         status = "success" if self.success else "failed"
         return StandardResponse(
             status=status,
@@ -86,6 +86,7 @@ class BaseAgent(ABC):
 
     async def execute_skill(self, skill_name: str, arguments: dict, context: dict) -> Any:
         """渐进式披露 Level 4-5: 加载脚本 → 编译 → 执行"""
+        context = dict(context)
         if hasattr(self, 'tool_registry') and self.tool_registry:
             context.setdefault("tool_registry", self.tool_registry)
         context.setdefault("mcp_manager", self.mcp_manager)
@@ -105,6 +106,29 @@ class BaseAgent(ABC):
         else:
             self.logger.skill_result(skill_name, str(result)[:200], elapsed=elapsed)
         return result
+
+    async def execute_lookup(self, skill_name: str, arguments: dict, context: dict) -> tuple[Any, dict]:
+        """查询结果保持原有格式，来源记录由本次调用独占。"""
+        provenance = {"source": "none", "fetched_at": None, "retryable": False, "cached": False}
+        data = await self.execute_skill(skill_name, arguments, {**context, "lookup_provenance": provenance})
+        return data, provenance
+
+    def collection_result(self, data: Any, provenance: dict, list_key: str, reasoning: str) -> AgentResult:
+        if (not isinstance(data, dict) or data.get("error")
+                or not isinstance(data.get(list_key), list) or provenance["source"] == "none"):
+            error = data.get("error") if isinstance(data, dict) else None
+            return AgentResult(
+                agent_name=self.name, success=False, data={list_key: []},
+                error=error or "查询结果不可用", metadata={**provenance, "status": "unavailable"},
+            )
+
+        items = [item for item in data[list_key] if isinstance(item, dict) and item.get("name")]
+        status = "empty" if not items else "partial" if provenance["source"] == "llm" else "ok"
+        return AgentResult(
+            agent_name=self.name, success=True, data={**data, list_key: items},
+            metadata={**provenance, "status": status}, reasoning=reasoning,
+            sources=[provenance["source"]],
+        )
 
     def add_trace(self, step: dict) -> None:
         """添加追踪记录"""

@@ -21,9 +21,9 @@ async def execute(arguments, context):
     extra_context = arguments.get("extra_context", "")
 
     if not topic:
-        return {"topic": "", "summary": "未指定查询主题"}
+        return {"topic": "", "summary": "未指定查询主题", "error": "未指定查询主题"}
     if not context.get("llm_client"):
-        return {"topic": topic, "summary": "LLM 服务不可用"}
+        return {"topic": topic, "summary": "LLM 服务不可用", "error": "LLM 服务不可用"}
 
     try:
         resp = await async_llm_json(
@@ -33,7 +33,8 @@ async def execute(arguments, context):
         )
         content = resp.choices[0].message.content
         parsed = _try_parse_json(content)
-        if parsed: return parsed
+        if isinstance(parsed, dict) and parsed:
+            return parsed
         return {"topic": topic, "summary": str(content)[:500], "details": [], "tips": []}
-    except Exception as e:
-        return {"topic": topic, "summary": f"查询失败: {e}", "details": [], "tips": []}
+    except Exception:
+        return {"topic": topic, "summary": "攻略建议暂不可用", "error": "攻略建议暂不可用", "details": [], "tips": []}

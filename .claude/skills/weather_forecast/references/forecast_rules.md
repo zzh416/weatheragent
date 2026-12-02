@@ -1,5 +1,5 @@
 ## 功能说明
-查询指定城市未来多天的天气预报，数据来源于 OpenWeatherMap 5天/3小时预报 API。将每3小时的数据按天聚合，计算日平均温度、主要天气状况。
+通过高德 MCP 的 `maps_weather` 查询指定城市的未来预报。服务返回每个覆盖日期的白天和夜间天气及温度。旅行规划按行程日期匹配预报，未覆盖的日期标记为「暂无已核实预报」。
 
 ## 使用场景
 - 用户询问"某地未来几天天气"
@@ -9,12 +9,10 @@
 ## 输出格式
 ```json
 {
-  "city": "东京",
-  "forecast": [
-    {"date": "2026-07-10", "avg_temp": 28.5, "avg_humidity": 70, "weather": "rain", "description": "小雨"},
-    {"date": "2026-07-11", "avg_temp": 30.1, "avg_humidity": 65, "weather": "clear", "description": "晴"}
-  ],
-  "summary": "东京 未来天气:\n2026-07-10: rain 28.5°C\n..."
+  "city": "杭州市",
+  "forecasts": [
+    {"date": "2026-07-10", "dayweather": "小雨", "nightweather": "多云", "daytemp": "28", "nighttemp": "22"}
+  ]
 }
 ```
 

@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 # 加载项目根目录的 .env 文件
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_PROJECT_ROOT / ".env")
+JWT_SECRET = os.getenv("JWT_SECRET", "")
 
 # ============================================================
 # LLM 配置 (通义千问 via DashScope)
@@ -35,9 +36,3 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 # Redis 缓存 (可选，不可用时自动降级)
 # REDIS_URL 如: redis://localhost:6379/0
 REDIS_URL = os.getenv("REDIS_URL", "")
-
-# ============================================================
-# 路径
-# ============================================================
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(os.path.dirname(PROJECT_ROOT), "logs")

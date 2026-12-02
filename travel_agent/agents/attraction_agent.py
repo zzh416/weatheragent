@@ -14,12 +14,14 @@ class AttractionAgent(BaseAgent):
     async def run(self, task: str, context: dict) -> AgentResult:
         dest = context.get("destination", "")
         if not dest:
-            return AgentResult(agent_name=self.name, success=False, error="缺少目的地")
+            return AgentResult(
+                agent_name=self.name, success=False, error="缺少目的地",
+                metadata={"status": "unavailable", "source": "none"},
+            )
 
         keywords = ", ".join(context.get("interests", [])) if context.get("interests") else "景点"
-        result = await self.execute_skill("poi_search", {
+        data, provenance = await self.execute_lookup("poi_search", {
             "keywords": keywords, "city": dest, "types": "景点"
         }, context)
 
-        return AgentResult(agent_name=self.name, success=True, data=result or {},
-                           reasoning=f"搜索了{dest}景点：{keywords}", sources=["amap", "llm"])
+        return self.collection_result(data, provenance, "pois", f"搜索了{dest}景点：{keywords}")

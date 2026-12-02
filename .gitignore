@@ -8,6 +8,11 @@ __pycache__/
 
 # 数据库
 *.db
+*.db-shm
+*.db-wal
+
+# 本地 Docker 镜像导出
+/weatheragent.tar
 
 # 日志
 logs/

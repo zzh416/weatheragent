@@ -2,6 +2,9 @@
 # 核心
 openai>=2.0
 requests>=2.32
+langgraph>=1,<2
+pydantic>=2,<3
+PyYAML>=6
 
 # Web 框架 (FastAPI + SSE)
 fastapi>=0.115
@@ -9,7 +12,7 @@ uvicorn>=0.30
 sse-starlette>=2.0
 
 # MCP 框架
-mcp>=1.0
+mcp>=1,<2
 
 # 数据库 (PostgreSQL 主存储 + SQLAlchemy)
 sqlalchemy>=2.0
@@ -21,7 +24,5 @@ redis>=5.0
 # 工具
 python-dotenv>=1.0
 
-# 认证 (JWT + bcrypt)
+# 认证 (JWT，密码使用标准库 scrypt)
 PyJWT>=2.9
-passlib>=1.7
-bcrypt>=4.0

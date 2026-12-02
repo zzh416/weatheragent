@@ -16,7 +16,7 @@ def _check_prerequisites() -> dict:
     """预检：判断各 MCP Server 是否具备运行条件"""
     results = {}
 
-    # 检查 npx/uvx
+    # 检查 uvx
     has_uvx = shutil.which("uvx") is not None
 
     # API Keys
@@ -49,17 +49,10 @@ MCP_SERVER_CONFIGS = {
     },
     "amap": {
         "command": "uvx",
-        "args": ["amap-mcp-server"],
+        # 高德工具的 MCP 依赖使用 Pydantic 2.12 前的类型解析接口。
+        "args": ["--python", sys.executable, "--with", "pydantic<2.12", "amap-mcp-server"],
         "env": {"AMAP_MAPS_API_KEY": AMAP_API_KEY},
         "enabled": _SERVER_READY["amap"],
         "description": "高德地图 (天气/POI/路线)",
     },
-}
-
-# Agent → MCP 依赖映射
-AGENT_MCP_MAP = {
-    "weather": ["amap"],
-    "attraction": ["amap"],
-    "hotel": ["hotel"],
-    "planner": [],
 }

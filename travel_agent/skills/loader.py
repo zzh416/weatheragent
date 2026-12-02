@@ -18,6 +18,8 @@ import os
 import re
 import yaml
 import asyncio
+from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Any, Optional
 from dataclasses import dataclass, field
 
@@ -286,24 +288,12 @@ class SkillLoader:
         # 将 __builtins__ 和常用模块注入命名空间
         # 包括异步 LLM 调用辅助，避免同步调用阻塞事件循环
         import json as _json_mod
-        from ..llm.client import call_llm_json as _sync_llm_json, call_llm as _sync_llm
+        from ..llm.client import call_llm_json as _sync_llm_json
 
         async def _async_llm_json(messages, temperature=0.3, model=None):
             """异步 LLM JSON 调用 — 在 exec 脚本中使用"""
             try:
                 return await asyncio.to_thread(_sync_llm_json, messages, temperature, model)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                # 创建假响应，让脚本自己的 try/except 处理
-                raise RuntimeError(f"LLM 调用失败: {e}") from e
-
-        async def _async_llm(messages, temperature=0.3, model=None):
-            """异步 LLM 调用 — 在 exec 脚本中使用"""
-            try:
-                return await asyncio.to_thread(_sync_llm, messages, temperature, model)
-            except asyncio.CancelledError:
-                raise
             except Exception as e:
                 raise RuntimeError(f"LLM 调用失败: {e}") from e
 
@@ -315,53 +305,73 @@ class SkillLoader:
             ctx_str = " ".join(f"{k}={v}" for k, v in ctx.items()) if ctx else ""
             log_fn(f"{msg} {ctx_str}".strip())
 
-        def _cache_key(prefix, *args):
-            raw = f"{prefix}:{':'.join(str(a) for a in args)}"
-            return raw.replace(" ", "_")[:200]
-
         def _cache_get(key):
             try:
-                from ...memory.session_cache import get_session_cache
+                from ..memory.session_cache import get_session_cache
                 return get_session_cache().get(f"skill:{key}")
             except Exception:
                 return None
 
         def _cache_set(key, value, ttl):
             try:
-                from ...memory.session_cache import get_session_cache
+                from ..memory.session_cache import get_session_cache
                 get_session_cache().set(f"skill:{key}", value, ttl)
             except Exception:
                 pass
 
         async def try_mcp_or_llm(mcp_manager, server, tool, mcp_args,
-                                  system_prompt, user_content, error_result=None):
-            """优先 MCP 调用（2s 超时），失败立刻 LLM 降级。带缓存避免重复调用。"""
-            # 缓存 TTL 按服务类型区分
+                                  system_prompt=None, user_content="", error_result=None,
+                                  *, provenance=None, list_key=None):
+            """调用 MCP，并在允许时使用模型建议。仅缓存来源明确的工具结果。"""
             cache_ttl = 21600 if server == "hotel" else 1800
-            ck = _cache_key(server, tool, _json_mod.dumps(mcp_args, sort_keys=True, ensure_ascii=False))
-            cached = _cache_get(ck)
-            if cached:
-                return cached
+            serialized_args = _json_mod.dumps(mcp_args, sort_keys=True, ensure_ascii=False)
+            key = f"provider:{server}:{tool}:{sha256(serialized_args.encode()).hexdigest()}"
+
+            def usable(payload):
+                return (
+                    isinstance(payload, dict)
+                    and bool(payload)
+                    and not payload.get("error")
+                    and (list_key is None or isinstance(payload.get(list_key), list))
+                )
+
+            def record(source, fetched_at=None, retryable=False, cached=False):
+                if provenance is not None:
+                    provenance.update(
+                        source=source, fetched_at=fetched_at,
+                        retryable=retryable, cached=cached,
+                    )
+
+            record("none")
+            cached = await asyncio.to_thread(_cache_get, key)
+            if isinstance(cached, dict) and cached.get("fetched_at") and usable(cached.get("data")):
+                record(server, cached["fetched_at"], cached=True)
+                return cached["data"]
 
             if mcp_manager:
                 try:
                     result = await asyncio.wait_for(
                         mcp_manager.call_tool(server, tool, mcp_args), timeout=2
                     )
-                    if isinstance(result, dict) and "error" in result:
-                        _log_skill("warning", f"MCP {server}/{tool} 返回错误",
-                                   error=result["error"])
-                    else:
-                        _cache_set(ck, result, cache_ttl)
+                    if usable(result):
+                        fetched_at = datetime.now(timezone.utc).isoformat()
+                        await asyncio.to_thread(
+                            _cache_set, key, {"data": result, "fetched_at": fetched_at}, cache_ttl,
+                        )
+                        record(server, fetched_at)
                         return result
+                    _log_skill("warning", f"MCP {server}/{tool} 返回空值、错误或无效结构")
                 except asyncio.TimeoutError:
-                    _log_skill("warning", f"MCP {server}/{tool} 超时(2s)，使用 LLM 降级")
+                    record("none", retryable=True)
+                    _log_skill("warning", f"MCP {server}/{tool} 超时(2s)")
                 except Exception:
-                    _log_skill("warning", f"MCP {server}/{tool} 调用失败，使用 LLM 降级")
+                    _log_skill("warning", f"MCP {server}/{tool} 调用失败")
             else:
-                _log_skill("warning", f"MCP Manager 不可用，{server}/{tool} 使用 LLM 降级")
+                _log_skill("warning", f"MCP Manager 不可用，无法查询 {server}/{tool}")
 
-            # LLM 降级
+            if system_prompt is None:
+                return error_result if error_result is not None else {"error": f"{server}/{tool} 调用失败"}
+
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -375,8 +385,9 @@ class SkillLoader:
                     lines = content.split("\n")
                     content = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
                 data = _json_mod.loads(content)
-                _cache_set(ck, data, 3600)
-                return data
+                if usable(data):
+                    record("llm", datetime.now(timezone.utc).isoformat())
+                    return data
             except Exception as e:
                 _log_skill("error", f"LLM 降级也失败: {e}", server=server, tool=tool)
 
@@ -389,13 +400,11 @@ class SkillLoader:
             "__builtins__": __builtins__,
             "json": _json_mod,
             "async_llm_json": _async_llm_json,
-            "async_llm": _async_llm,
             "logger": _log_skill,
             "try_mcp_or_llm": try_mcp_or_llm,
         }
-        local_ns = {}
-        exec(code, exec_globals, local_ns)
-        func = local_ns.get("execute")
+        exec(code, exec_globals)
+        func = exec_globals.get("execute")
         if func:
             self._func_cache[cache_key] = func
         return func
@@ -421,8 +430,6 @@ class SkillLoader:
             if asyncio.iscoroutine(result):
                 result = await result
             return result
-        except asyncio.CancelledError:
-            return {"error": f"Skill '{name}' 执行被取消"}
         except Exception as e:
             return {"error": f"Skill '{name}' 执行异常: {str(e)}"}
 

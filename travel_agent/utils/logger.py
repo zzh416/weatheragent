@@ -1,28 +1,16 @@
 # travel_agent/utils/logger.py
-"""Agent 日志系统 — 控制台输出 + 内存缓冲（供 UI 读取）"""
+"""Agent 控制台日志。"""
 
 import time
 import json
 import sys
 from datetime import datetime
 from typing import Any, Optional
-from collections import deque
-
-# 最多保留 500 条日志在内存中
-_MAX_LOG_EVENTS = 500
-
-# 全局日志事件缓冲（供 Streamlit UI 轮询读取）
-LOG_EVENTS: deque = deque(maxlen=_MAX_LOG_EVENTS)
 
 
 def _timestamp() -> str:
     """返回当前时间的格式化字符串（HH:MM:SS）。"""
     return datetime.now().strftime("%H:%M:%S")
-
-
-def _elapsed(start: float) -> str:
-    """计算从 start 时间戳到现在的耗时，返回格式化字符串。"""
-    return f"{time.time() - start:.2f}s"
 
 
 class AgentLogger:
@@ -31,9 +19,9 @@ class AgentLogger:
     用法:
         logger = AgentLogger("WeatherAgent")
         logger.start("查询天气", destination="东京")
-        logger.llm_call("weather_current", args={"city": "Tokyo"}, elapsed=2.3)
-        logger.skill_result("weather_current", data={...}, elapsed=0.5)
-        logger.done("天气查询完成", data={...}, elapsed=5.0)
+        logger.llm_call("weather_forecast", args={"city": "Tokyo"}, elapsed=2.3)
+        logger.skill_result("weather_forecast", data={...}, elapsed=0.5)
+        logger.done("天气查询完成", data={...})
     """
 
     def __init__(self, tag: str = "Agent"):
@@ -44,7 +32,7 @@ class AgentLogger:
     # ---- 内部 ----
 
     def _emit(self, level: str, message: str, data: Any = None, **kwargs) -> None:
-        """将日志事件输出到控制台（带颜色）并写入全局缓冲供 UI 读取。"""
+        """将日志写入控制台。"""
         ts = _timestamp()
         elapsed = kwargs.pop("elapsed", None)
 
@@ -71,20 +59,6 @@ class AgentLogger:
         # 数据详情的缩进打印
         if data is not None:
             self._print_data(data)
-
-        # 存入全局缓冲（供 UI 读取）
-        event = {
-            "timestamp": ts,
-            "tag": self.tag,
-            "level": level,
-            "message": message,
-            "elapsed": elapsed,
-        }
-        if isinstance(data, dict):
-            event["data"] = data
-        elif isinstance(data, str) and len(data) < 500:
-            event["data"] = data
-        LOG_EVENTS.append(event)
 
     def _print_data(self, data: Any, indent: int = 6) -> None:
         """格式化打印数据到 stderr，限制输出长度防止刷屏。"""

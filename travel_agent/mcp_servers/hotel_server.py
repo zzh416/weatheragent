@@ -55,18 +55,29 @@ def search_hotels(
         resp = requests.get(SERPAPI_URL, params=params, timeout=15)
         resp.raise_for_status()
         data = resp.json()
+        if data.get("error"):
+            return {"error": "酒店来源返回错误", "hotels": [], "count": 0}
 
         hotels = []
         for h in data.get("properties", [])[:10]:
-            hotels.append({
+            nightly = h.get("rate_per_night") or {}
+            total = h.get("total_rate") or {}
+            hotel = {
                 "name": h.get("name", "未知"),
-                "price": h.get("total_rate", {}).get("lowest_price", "未知"),
+                "price": nightly.get("lowest") or nightly.get("display_price") or "未知",
+                "nightly_price_amount": nightly.get("extracted_lowest", nightly.get("extracted_display_price")),
+                "currency": currency,
                 "rating": h.get("overall_rating", "暂无"),
                 "location": h.get("nearby_places", [{}])[0].get("name", "") if h.get("nearby_places") else "",
                 "type": h.get("type", "酒店"),
                 "thumbnail": h.get("images", [{}])[0].get("thumbnail", "") if h.get("images") else "",
                 "link": h.get("link", ""),
-            })
+            }
+            if total:
+                hotel["total_price"] = total.get("lowest") or total.get("display_price")
+            if h.get("gps_coordinates"):
+                hotel["gps_coordinates"] = h["gps_coordinates"]
+            hotels.append(hotel)
 
         return {
             "destination": destination,
@@ -75,8 +86,8 @@ def search_hotels(
             "hotels": hotels,
             "count": len(hotels),
         }
-    except Exception as e:
-        return {"error": str(e), "hotels": [], "count": 0}
+    except (requests.RequestException, ValueError):
+        return {"error": "酒店来源请求失败", "hotels": [], "count": 0}
 
 
 @mcp.tool()
@@ -106,9 +117,9 @@ def filter_hotels(
     for h in hotels:
         # 价格筛选
         if max_price > 0:
-            price_str = str(h.get("price", ""))
+            price_str = str(h.get("nightly_price_amount") or h.get("price", ""))
             try:
-                price_num = float(price_str.replace("¥", "").replace(",", "").replace("元", ""))
+                price_num = float(price_str.replace("¥", "").replace("￥", "").replace(",", "").replace("元", ""))
                 if price_num > max_price:
                     continue
             except ValueError:

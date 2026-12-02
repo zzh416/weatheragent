@@ -2,7 +2,7 @@
 
 基于 Multi-Agent + MCP 架构的国内旅行规划系统。输入目的地和日期，自动查询天气、景点、酒店，生成逐日行程。
 
-**技术栈**: Python 3.10+ / FastAPI + SSE / Qwen-Plus / MCP / SQLite (可选 PostgreSQL)
+**技术栈**: Python 3.10+ / FastAPI + SSE / LangGraph / Qwen-Plus / MCP / SQLite (可选 PostgreSQL)
 
 ---
 
@@ -13,6 +13,8 @@ pip install -r travel_agent/requirements.txt
 cp .env.example .env  # 填入 API Key
 python app.py         # http://localhost:8502
 ```
+
+打开页面后，先登录或注册账号，再填写旅行表单。规划进度和结果只对提交任务的账号开放。
 
 | 服务 | 用途 | 获取 |
 |------|------|------|
@@ -25,24 +27,24 @@ python app.py         # http://localhost:8502
 ## 架构
 
 ```
-用户 → index.html
-        ↓ POST /api/plan → SSE 流式推送 + 轮询兜底
-      PlannerAgent（全链路）
-        ├─ 意图分析（LLM JSON + 偏好记忆加载）
-        ├─ Phase 1: 3 Agent 并行 (Semaphore(7), 共享 state)
-        │   ├─ WeatherAgent（高德天气 → LLM 降级）
-        │   ├─ HotelAgent（SerpAPI → LLM 降级）
-        │   └─ AttractionAgent（高德 POI）
-        ├─ Phase 2: 行程生成（概况规划→逐天串行→距离校验）
-        └─ Phase 3: 最终回答（SSE 逐字流式）
-        → 偏好记忆保存（备注提取 + LLM 补充 + 冲突检测）
+旅行表单 → POST /api/plan → LangGraph 工作流
+   准备表单数据和备注偏好
+         ↓
+   并行查询天气、酒店、景点和攻略建议
+         ↓ 分支各自写入任务状态和数据来源
+   汇合结果 → 生成行程 → 流式输出攻略
+            SSE 进度与结果 + 轮询兜底
 ```
+
+表单可直接提交 `destination`、`origin`、`start_date`、`end_date`、`budget`、`travelers` 和 `notes`。日期使用 `YYYY-MM-DD`，也可留待确定。后端按往返日期计算天数，旧的 `{"query": "…"}` 请求仍可使用。
+
+天气按旅行日期匹配高德预报。缺失日期显示「暂无已核实预报」，酒店和景点查询照常执行。任务结果中的 `agent_status` 提供查询状态和来源。
 
 ### 4 个 Agent
 
 | Agent | 功能 | 数据源 |
 |-------|------|--------|
-| PlannerAgent | 全链路编排：意图分析→并行查询→逐天行程→流式回答 | LLM + 高德 |
+| PlannerAgent | LangGraph 编排、备注解析、逐天行程和流式回答 | LLM + 高德 |
 | WeatherAgent | 天气查询 | 高德 maps_weather |
 | HotelAgent | 酒店搜索 + 条件筛选 | SerpAPI |
 | AttractionAgent | 景点 POI 搜索 | 高德 text_search |
@@ -58,7 +60,7 @@ python app.py         # http://localhost:8502
 
 | Skill | 调用者 | API |
 |-------|--------|-----|
-| weather_current | WeatherAgent | 高德 |
+| weather_current | 可选的实时天气 Skill | 高德 |
 | weather_forecast | WeatherAgent | 高德 |
 | poi_search | AttractionAgent | 高德 |
 | hotel_search | HotelAgent | SerpAPI |
@@ -72,9 +74,9 @@ python app.py         # http://localhost:8502
 |------|------|
 | Semaphore(7) | 7 路 LLM 全并发 |
 | 三层缓存 | hotel 6h / POI 30min / LLM 1h，Redis/内存降级 |
-| 流式输出 | 行程逐天推送 + 最终回答逐字 SSE |
+| 流式输出 | 按任务推送逐天进度和攻略文字 |
 | 概况规划 | LLM 先分配每日主题+节奏，再逐天展开 |
-| 共享 state | 子 Agent 同享 {destination, dates, interests, ...} |
+| 共享状态 | 各节点读取所需表单字段，分别提交各自的查询结果 |
 | 距离校验 | 高德 geocode + distance API，>90min 警告 |
 | 超时保底 | asyncio.wait_for(60s)，MCP 2s 快速失败 |
 | 轮询兜底 | SSE 断开自动切 2s 轮询 |
@@ -99,7 +101,7 @@ weatheragent/
 └── travel_agent/
     ├── api/server.py         # FastAPI（auth + plan + SSE + 记忆保存）
     ├── api/task_manager.py   # 异步任务 + SSE 队列
-    ├── auth/auth.py          # JWT + bcrypt
+    ├── auth/auth.py          # JWT + scrypt
     ├── agents/               # 4 Agent（Planner+Weather+Hotel+Attraction）
     ├── skills/loader.py      # SkillLoader（5级加载+注入+缓存）
     ├── llm/client.py         # LLM 客户端（Semaphore(7)+流式）

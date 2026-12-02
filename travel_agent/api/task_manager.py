@@ -7,20 +7,22 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from travel_agent.schema.request import PlanForm
+
 
 class TaskContext:
     """单个任务的上下文 — 包含 SSE 事件队列和状态"""
 
-    def __init__(self, task_id: str, query: str, user_id: str = "anonymous"):
+    def __init__(self, task_id: str, query: str, user_id: str = "anonymous", form: PlanForm | None = None):
         """初始化任务上下文：存储 task_id、query、user_id，创建 SSE 事件队列并设置状态为 pending。"""
         self.task_id = task_id
         self.query = query
         self.user_id = user_id
+        self.form = form
         self.queue: asyncio.Queue = asyncio.Queue()
         self.status = "pending"  # pending | running | done | error
         self.result = None
         self.error = None
-        self.created_at = datetime.now().isoformat()
 
     def emit(self, event_type: str, data: dict = None, message: str = ""):
         """向 SSE 队列推送事件。"""
@@ -46,10 +48,10 @@ class TaskManager:
         """初始化空的任务字典，存储 task_id 到 TaskContext 的映射。"""
         self._tasks: dict[str, TaskContext] = {}
 
-    def create(self, query: str, user_id: str = "anonymous") -> TaskContext:
+    def create(self, query: str, user_id: str = "anonymous", form: PlanForm | None = None) -> TaskContext:
         """用 uuid4 生成 task_id 并创建 TaskContext 注册到内部字典。"""
         task_id = uuid.uuid4().hex[:12]
-        ctx = TaskContext(task_id, query, user_id)
+        ctx = TaskContext(task_id, query, user_id, form)
         self._tasks[task_id] = ctx
         return ctx
 
@@ -61,29 +63,23 @@ class TaskManager:
         """SSE 事件生成器 — 从队列中消费事件并 yield。"""
         ctx = self.get(task_id)
         if ctx is None:
-            yield f"event: error\ndata: {json.dumps({'message': '任务不存在'})}\n\n"
+            yield {"event": "error", "data": json.dumps({"message": "任务不存在"}, ensure_ascii=False)}
             return
 
-        # 先发送当前日志
-        yield f"event: task_id\ndata: {json.dumps({'task_id': task_id, 'status': ctx.status})}\n\n"
+        yield {"event": "task_id", "data": json.dumps({"task_id": task_id, "status": ctx.status})}
 
         while True:
+            if ctx.queue.empty() and ctx.status in ("done", "error"):
+                data = {"result": ctx.result} if ctx.status == "done" else {"message": ctx.error}
+                yield {"event": ctx.status, "data": json.dumps({"data": data}, ensure_ascii=False)}
+                return
             try:
                 event = await asyncio.wait_for(ctx.queue.get(), timeout=10)
-                yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                yield {"event": event["type"], "data": json.dumps(event, ensure_ascii=False)}
                 if event["type"] in ("done", "error"):
-                    break
+                    return
             except asyncio.TimeoutError:
-                yield f": heartbeat\n\n"
-                if ctx.status in ("done", "error"):
-                    break
-
-        # 发送最终结果
-        if ctx.result:
-            yield (
-                f"event: done\n"
-                f"data: {json.dumps({'task_id': task_id, 'result': ctx.result}, ensure_ascii=False)}\n\n"
-            )
+                yield {"comment": "heartbeat"}
 
 
 _task_manager: Optional[TaskManager] = None

@@ -25,7 +25,7 @@ weatheragent/
     ├── api/
     │   ├── server.py                   # FastAPI（auth + plan + SSE + 记忆保存）
     │   └── task_manager.py             # 异步任务 + SSE 事件队列
-    ├── auth/auth.py                    # JWT + bcrypt
+    ├── auth/auth.py                    # JWT + scrypt
     ├── agents/                         # 4 个 Agent + 基类
     │   ├── __init__.py                 #   导出
     │   ├── base.py                     #   Agent 基类 + AgentResult
@@ -37,7 +37,7 @@ weatheragent/
     ├── llm/client.py                   # LLM 客户端（Semaphore(7)+流式）
     ├── mcp_clients/
     │   ├── manager.py                  # MCPClientManager
-    │   └── config.py                   # 2 Server 配置 + AGENT_MCP_MAP
+    │   └── config.py                   # 2 Server 配置和前置检查
     ├── mcp_servers/hotel_server.py     # SerpAPI 酒店
     ├── schema/                         # Pydantic 响应模型
     │   ├── __init__.py
@@ -110,7 +110,7 @@ weatheragent/
 | 文件 | 功能 |
 |------|------|
 | `manager.py` | connect_all / call_tool / cleanup |
-| `config.py` | 配置 + 前置检查 + AGENT_MCP_MAP |
+| `config.py` | Server 配置和前置检查 |
 
 ### 7. 记忆系统 (`memory/`)
 

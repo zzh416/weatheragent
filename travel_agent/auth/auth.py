@@ -1,42 +1,55 @@
 # travel_agent/auth/auth.py
-"""JWT Token 签发/验证 + bcrypt 密码哈希"""
+"""JWT 会话与密码校验。"""
 
-import os
 import hashlib
+import hmac
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+
 import jwt
 from fastapi import Request, HTTPException
 
-# JWT 密钥（生产环境应放 .env）
-_JWT_SECRET = os.getenv("JWT_SECRET", secrets.token_hex(32))
+from ..config import JWT_SECRET
+
+SESSION_COOKIE = "travel_session"
+SESSION_MAX_AGE = 72 * 60 * 60
+_JWT_SECRET = JWT_SECRET or secrets.token_hex(32)
 _JWT_ALGORITHM = "HS256"
-_TOKEN_EXPIRE_HOURS = 72
+
+
+def _scrypt(password: str, salt: bytes) -> str:
+    return hashlib.scrypt(
+        password.encode(), salt=salt, n=2**15, r=8, p=3, maxmem=64 * 1024 * 1024,
+    ).hex()
 
 
 def hash_password(password: str) -> str:
-    """用 SHA-256 + 随机盐对密码做哈希，返回 salt:hash 格式。"""
-    salt = secrets.token_hex(16)
-    h = hashlib.sha256(f"{salt}{password}".encode()).hexdigest()
-    return f"{salt}:{h}"
+    """保存带随机盐的 scrypt 哈希。"""
+    salt = secrets.token_bytes(16)
+    return f"scrypt${salt.hex()}${_scrypt(password, salt)}"
 
 
 def verify_password(password: str, stored: str) -> bool:
-    """验证密码是否匹配存储的 salt:hash。"""
+    """验证现有账号和新账号的密码。"""
     try:
-        salt, h = stored.split(":", 1)
-        return hashlib.sha256(f"{salt}{password}".encode()).hexdigest() == h
+        if stored.startswith("scrypt$"):
+            _, salt, expected = stored.split("$", 2)
+            return hmac.compare_digest(_scrypt(password, bytes.fromhex(salt)), expected)
+        salt, expected = stored.split(":", 1)
+        legacy = hashlib.sha256(f"{salt}{password}".encode()).hexdigest()
+        return hmac.compare_digest(legacy, expected)
     except (ValueError, AttributeError):
         return False
 
 
 def create_token(user_id: str) -> str:
     """签发 JWT Token，72 小时过期。"""
+    now = datetime.now(timezone.utc)
     payload = {
         "sub": user_id,
-        "iat": datetime.utcnow(),
-        "exp": datetime.utcnow() + timedelta(hours=_TOKEN_EXPIRE_HOURS),
+        "iat": now,
+        "exp": now + timedelta(seconds=SESSION_MAX_AGE),
     }
     return jwt.encode(payload, _JWT_SECRET, algorithm=_JWT_ALGORITHM)
 
@@ -44,18 +57,23 @@ def create_token(user_id: str) -> str:
 def verify_token(token: str) -> Optional[str]:
     """验证 JWT Token，返回 user_id 或 None。"""
     try:
-        payload = jwt.decode(token, _JWT_SECRET, algorithms=[_JWT_ALGORITHM])
+        payload = jwt.decode(token, _JWT_SECRET, algorithms=[_JWT_ALGORITHM], options={"require": ["sub", "exp"]})
         return payload.get("sub")
     except jwt.PyJWTError:
         return None
 
 
 def get_user_id_from_request(req: Request) -> str:
-    """从请求 Authorization header 提取并验证 user_id，失败抛 401。"""
-    auth = req.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
+    """验证 API Bearer token 或浏览器会话 Cookie。"""
+    authorization = req.headers.get("Authorization")
+    if authorization is None:
+        token = req.cookies.get(SESSION_COOKIE)
+    else:
+        scheme, _, value = authorization.partition(" ")
+        token = value.strip() if scheme.lower() == "bearer" else None
+    if not token:
         raise HTTPException(401, "未登录，请先注册/登录")
-    user_id = verify_token(auth[7:])
+    user_id = verify_token(token)
     if not user_id:
         raise HTTPException(401, "Token 无效或已过期，请重新登录")
     return user_id

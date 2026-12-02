@@ -10,7 +10,7 @@ def _parse_price(val) -> float:
     # 去掉常见货币符号、逗号、空格
     cleaned = re.sub(r'[$￥¥,，\s]', '', val)
     # 提取数字部分（支持小数）
-    nums = re.findall(r'[\d.]+', cleaned)
+    nums = re.findall(r'\d+(?:\.\d+)?', cleaned)
     return float(nums[0]) if nums else 0
 
 
@@ -22,12 +22,12 @@ def _extract_hotels(data) -> list:
         try: data = json.loads(data)
         except (json.JSONDecodeError, TypeError): return []
     if isinstance(data, list):
-        return data
+        return [item for item in data if isinstance(item, dict)]
     if isinstance(data, dict):
         # 尝试常见字段名
         for key in ("hotels", "properties", "data", "results"):
             if key in data:
-                return data[key]
+                return _extract_hotels(data[key])
         return [data]  # 单个酒店对象
     return []
 
@@ -35,23 +35,11 @@ def _extract_hotels(data) -> list:
 async def execute(arguments, context):
     """按价格、评分、位置筛选酒店。MCP 失败时本地计算。"""
     hotels_data = arguments.get("hotels_data", "")
-    max_price = arguments.get("max_price", 0)
-    min_rating = arguments.get("min_rating", 0)
+    max_price = arguments.get("max_price") or 0
+    min_rating = arguments.get("min_rating") or 0
     location_keyword = arguments.get("location_keyword", "")
 
-    # 先提取酒店列表（内联 helper 避免 exec 命名空间问题）
-    def _extract(data):
-        if data is None: return []
-        if isinstance(data, str):
-            try: data = json.loads(data)
-            except (json.JSONDecodeError, TypeError): return []
-        if isinstance(data, list): return data
-        if isinstance(data, dict):
-            for key in ("hotels", "properties", "data", "results"):
-                if key in data: return data[key]
-            return [data]
-        return []
-    hotels = _extract(hotels_data)
+    hotels = _extract_hotels(hotels_data)
     if not hotels:
         return {"filtered": [], "count": 0, "error": "无有效酒店数据"}
 
@@ -79,7 +67,10 @@ async def execute(arguments, context):
     filtered = []
     for h in hotels:
         if max_price > 0:
-            p = _parse_price(h.get("price") or h.get("rate_per_night", {}).get("extracted_lowest", 0))
+            nightly_rate = h.get("rate_per_night")
+            if isinstance(nightly_rate, dict):
+                nightly_rate = nightly_rate.get("extracted_lowest") or nightly_rate.get("lowest")
+            p = _parse_price(h.get("nightly_price_amount") or h.get("price") or nightly_rate)
             if p > max_price:
                 continue
         if min_rating > 0:

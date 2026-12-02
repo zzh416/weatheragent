@@ -4,33 +4,26 @@
 import asyncio
 import json
 import os
-import atexit
-import subprocess as _sp
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from .config import MCP_SERVER_CONFIGS
 
 
-# 退出时强制杀所有 MCP 子进程
-def _kill_mcp_children() -> None:
-    """退出时强制终止所有 MCP 子进程。"""
-    try:
-        if os.name == 'nt':
-            _sp.run('wmic process where "name=\'python.exe\' and commandline like \'%mcp_servers%\'" call terminate',
-                    shell=True, capture_output=True, timeout=5)
-    except Exception:
-        pass
-atexit.register(_kill_mcp_children)
+@dataclass
+class _Connection:
+    task: asyncio.Task
+    ready: asyncio.Future
+    stop: asyncio.Event
 
 
 class MCPClientManager:
     """管理 MCP Client 的连接和工具调用"""
 
     def __init__(self, enabled_servers: Optional[list[str]] = None):
-        """初始化并存储启用的服务器白名单、会话字典、传输上下文和失败集合。"""
         self._enabled = enabled_servers
         self._sessions: dict[str, Any] = {}
-        self._transports: dict[str, tuple] = {}
+        self._connections: dict[str, _Connection] = {}
         self._failed: set = set()
 
     @property
@@ -48,62 +41,46 @@ class MCPClientManager:
     async def connect_all(self, server_names: Optional[list[str]] = None) -> dict:
         """连接所有可用的 MCP Server，返回已连接的 session 字典。"""
         names = server_names or self.active_servers
-        names = [n for n in names if n not in self._sessions and n not in self._failed]
-        if not names:
-            return self._sessions
-
-        tasks = [self._connect_one(name) for name in names]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        for name, result in zip(names, results):
-            if isinstance(result, Exception):
-                print(f"[MCPManager] {name} 连接失败: {result}")
-                self._failed.add(name)
-            elif result is not None:
-                self._sessions[name] = result
+        ready_connections = []
+        for name in names:
+            if name in self._failed or not MCP_SERVER_CONFIGS.get(name, {}).get("enabled"):
+                continue
+            connection = self._connections.get(name)
+            if connection is None:
+                ready = asyncio.get_running_loop().create_future()
+                stop = asyncio.Event()
+                task = asyncio.create_task(self._run_connection(name, ready, stop), name=f"mcp:{name}")
+                connection = self._connections[name] = _Connection(task, ready, stop)
+            ready_connections.append(asyncio.shield(connection.ready))
+        if ready_connections:
+            await asyncio.gather(*ready_connections)
         return self._sessions
 
-    async def _connect_one(self, server_name: str):
-        """连接单个 MCP Server。
-
-        Args:
-            server_name: MCP Server 名称。
-
-        Returns:
-            成功返回 session 对象，失败返回 None。
-        """
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-
-        cfg = MCP_SERVER_CONFIGS.get(server_name)
-        if not cfg or not cfg.get("enabled", False):
-            return None
-
+    async def _run_connection(self, server_name: str, ready: asyncio.Future, stop: asyncio.Event) -> None:
+        """在同一个任务中进入及退出 MCP 的 AnyIO 作用域。"""
         try:
+            from mcp import ClientSession, StdioServerParameters
+            from mcp.client.stdio import stdio_client
+
+            cfg = MCP_SERVER_CONFIGS[server_name]
             env = {**os.environ, **(cfg.get("env") or {})}
             params = StdioServerParameters(
                 command=cfg["command"], args=cfg["args"], env=env if env else None,
             )
 
-            transport_ctx = stdio_client(params)
-            read, write = await transport_ctx.__aenter__()
-            session_ctx = ClientSession(read, write)
-            session = await session_ctx.__aenter__()
-            await session.initialize()
-
-            self._transports[server_name] = (transport_ctx, session_ctx, session)
-
-            try:
-                tools_result = await session.list_tools()
-                if hasattr(tools_result, 'tools'):
-                    print(f"[MCPManager] {server_name} 已连接, 工具: {[t.name for t in tools_result.tools]}")
-            except Exception:
-                pass
-            return session
+            async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                await asyncio.wait_for(session.initialize(), timeout=30)
+                self._sessions[server_name] = session
+                print(f"[MCPManager] {server_name} 已连接")
+                ready.set_result(None)
+                await stop.wait()
         except Exception as e:
             print(f"[MCPManager] {server_name} 连接失败: {e}")
             self._failed.add(server_name)
-            return None
+        finally:
+            self._sessions.pop(server_name, None)
+            if not ready.done():
+                ready.set_result(None)
 
     async def call_tool(self, server_name: str, tool_name: str, arguments: dict) -> Any:
         """调用指定 MCP Server 的工具。
@@ -150,23 +127,21 @@ class MCPClientManager:
             return {"error": f"调用 {tool_name} 失败: {str(e) or type(e).__name__}"}
 
     def close(self) -> None:
-        """释放引用，子进程由 atexit 处理。"""
+        """通知已启动的连接任务释放各自的子进程。"""
         self._sessions.clear()
-        self._transports.clear()
+        for connection in self._connections.values():
+            if connection.ready.done():
+                connection.stop.set()
+            else:
+                connection.task.cancel()
+                connection.ready.cancel()
 
     async def cleanup(self) -> None:
         """主动清理所有 MCP 连接（在事件循环还活着时调用）。"""
-        for name, (transport_ctx, session_ctx, session) in list(self._transports.items()):
-            try:
-                await session_ctx.__aexit__(None, None, None)
-            except Exception:
-                pass
-            try:
-                await transport_ctx.__aexit__(None, None, None)
-            except Exception:
-                pass
-        self._sessions.clear()
-        self._transports.clear()
+        self.close()
+        if self._connections:
+            await asyncio.gather(*(connection.task for connection in self._connections.values()), return_exceptions=True)
+            self._connections.clear()
 
 
 _default_manager: Optional[MCPClientManager] = None

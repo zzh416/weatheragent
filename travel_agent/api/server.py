@@ -3,24 +3,30 @@
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 
-# 确保项目路径
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(_PROJECT_ROOT))
-
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
+
+from travel_agent.auth import (
+    SESSION_COOKIE,
+    SESSION_MAX_AGE,
+    create_token,
+    get_user_id_from_request,
+    hash_password,
+    verify_password,
+)
+from travel_agent.schema.request import PlanForm
 
 from .task_manager import get_task_manager
 
 app = FastAPI(title="AI 旅行智能助手 API", version="3.0")
 
 # 静态文件
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _static_dir = _PROJECT_ROOT / "static"
 if _static_dir.is_dir():
     import os as _os
@@ -34,6 +40,16 @@ class PlanRequest(BaseModel):
 class AuthRequest(BaseModel):
     username: str
     password: str
+
+
+def _start_session(request: Request, response: Response, user_id: str, username: str) -> dict:
+    token = create_token(user_id)
+    response.set_cookie(
+        SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, httponly=True,
+        secure=request.url.scheme == "https", samesite="lax",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"user_id": user_id, "username": username, "token": token}
 
 
 @app.get("/api/locations")
@@ -56,47 +72,61 @@ async def index():
 
 
 @app.post("/api/auth/register")
-async def register(req: AuthRequest):
+def register(req: AuthRequest, request: Request, response: Response):
     """注册新用户。"""
     if len(req.username) < 2 or len(req.password) < 4:
         raise HTTPException(400, "用户名至少2位，密码至少4位")
-    from travel_agent.auth import hash_password
     from travel_agent.memory import MemoryManager
     mm = MemoryManager()
     user_id = mm.store.register_user(req.username, hash_password(req.password))
     if not user_id:
         raise HTTPException(409, "用户名已存在")
-    from travel_agent.auth import create_token
-    return {"user_id": user_id, "username": req.username, "token": create_token(user_id)}
+    return _start_session(request, response, user_id, req.username)
 
 
 @app.post("/api/auth/login")
-async def login(req: AuthRequest):
+def login(req: AuthRequest, request: Request, response: Response):
     """用户登录。"""
-    from travel_agent.auth import verify_password, create_token
     from travel_agent.memory import MemoryManager
     mm = MemoryManager()
     user = mm.store.authenticate_user(req.username)
     if not user or not verify_password(req.password, user["password_hash"]):
         raise HTTPException(401, "用户名或密码错误")
-    return {"user_id": user["user_id"], "username": req.username, "token": create_token(user["user_id"])}
+    return _start_session(request, response, user["user_id"], req.username)
+
+
+@app.get("/api/auth/me")
+def current_account(response: Response, user_id: str = Depends(get_user_id_from_request)):
+    """Load the authenticated account for the browser."""
+    from travel_agent.memory import MemoryManager
+
+    username = MemoryManager().store.get_username(user_id)
+    if username is None:
+        raise HTTPException(401, "登录账号已不可用，请重新登录")
+    response.headers["Cache-Control"] = "no-store"
+    return {"user_id": user_id, "username": username}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    """Clear the browser's session cookie."""
+    response.delete_cookie(
+        SESSION_COOKIE, httponly=True, secure=request.url.scheme == "https", samesite="lax",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True}
 
 
 @app.post("/api/plan")
-async def submit_plan(req: PlanRequest, request: Request):
+async def submit_plan(req: PlanForm | PlanRequest, user_id: str = Depends(get_user_id_from_request)):
     """提交旅行规划任务，立即返回 task_id。"""
-    if not req.query.strip():
+    form = req if isinstance(req, PlanForm) else None
+    query = form.describe() if form else req.query.strip()
+    if not query:
         raise HTTPException(400, "查询内容不能为空")
 
-    # 从 JWT 提取 user_id（可选，未登录也能用）
-    from travel_agent.auth import get_user_id_from_request
-    try:
-        user_id = get_user_id_from_request(request)
-    except HTTPException:
-        user_id = "anonymous"
-
     tm = get_task_manager()
-    ctx = tm.create(req.query.strip(), user_id)
+    ctx = tm.create(query, user_id, form)
 
     # 异步启动规划任务（不阻塞响应）
     asyncio.create_task(_run_plan(ctx))
@@ -105,30 +135,23 @@ async def submit_plan(req: PlanRequest, request: Request):
 
 
 @app.get("/api/plan/{task_id}/stream")
-async def stream_plan(task_id: str):
+async def stream_plan(task_id: str, user_id: str = Depends(get_user_id_from_request)):
     """SSE 流式端点 — 实时推送规划过程。"""
     tm = get_task_manager()
     ctx = tm.get(task_id)
-    if ctx is None:
+    if ctx is None or ctx.user_id != user_id:
         raise HTTPException(404, "任务不存在")
 
-    async def event_generator():
-        """遍历 TaskManager 的 SSE 事件流，逐条 yield 给 EventSourceResponse；异常时推送 error 事件。"""
-        try:
-            async for event in tm.stream_events(task_id):
-                yield event
-        except Exception as e:
-            yield f"event: error\ndata: {json.dumps({'message': f'SSE异常: {e}'})}\n\n"
-
-    return EventSourceResponse(event_generator(), ping=5)
+    return EventSourceResponse(tm.stream_events(task_id), ping=5)
 
 
 @app.get("/api/plan/{task_id}")
-async def get_result(task_id: str):
+async def get_result(task_id: str, response: Response, user_id: str = Depends(get_user_id_from_request)):
     """查询任务结果。"""
     ctx = get_task_manager().get(task_id)
-    if ctx is None:
+    if ctx is None or ctx.user_id != user_id:
         raise HTTPException(404, "任务不存在")
+    response.headers["Cache-Control"] = "no-store"
     return {
         "task_id": task_id,
         "status": ctx.status,
@@ -139,14 +162,13 @@ async def get_result(task_id: str):
 
 async def _run_plan(ctx):
     """后台执行旅行规划任务。"""
-    tm = get_task_manager()
     ctx.status = "running"
+    mcp = None
 
     try:
         from travel_agent.llm.client import get_client
         from travel_agent.mcp_clients.manager import MCPClientManager
         from travel_agent.agents.planner import PlannerAgent
-        from travel_agent.utils.logger import LOG_EVENTS
 
         ctx.emit("log", message="正在初始化 LLM 和 MCP 服务...")
 
@@ -157,55 +179,28 @@ async def _run_plan(ctx):
         connected = await mcp.connect_all()
         ctx.emit("log", message=f"MCP 已连接: {list(connected.keys())}")
 
-        log_index = len(LOG_EVENTS)
-        async def _flush_logs():
-            nonlocal log_index
-            while ctx.status == "running":
-                while log_index < len(LOG_EVENTS):
-                    entry = LOG_EVENTS[log_index]; log_index += 1
-                    msg = entry.get("message", "")
-                    if msg and not msg.startswith("LLM 回复") and not msg.startswith("LLM JSON"):
-                        ctx.emit("log", message=msg[:200])
-                await asyncio.sleep(0.3)
-        log_task = asyncio.create_task(_flush_logs())
-
         def _on_stream_chunk(chunk: str):
             ctx.emit("stream", message=chunk)
 
         planner = PlannerAgent(llm_client=llm, mcp_manager=mcp)
         result = await planner.run(ctx.query, {
+            "form": ctx.form,
             "user_id": ctx.user_id,
             "stream_callback": _on_stream_chunk,
+            "progress_callback": ctx.log,
         })
-
-        log_task.cancel()
-        try:
-            await log_task
-        except asyncio.CancelledError:
-            pass
-
-        # 刷新剩余日志
-        while log_index < len(LOG_EVENTS):
-            entry = LOG_EVENTS[log_index]
-            log_index += 1
-            msg = entry.get("message", "")
-            if msg:
-                ctx.emit("log", message=msg[:200])
 
         if result.success:
             # === 偏好记忆保存 ===
             try:
-                from travel_agent.memory import MemoryManager
-                mm = MemoryManager()
-                intent = (result.data or {}).get("intent", {})
-                dest = intent.get("destination", "")
-                final_answer = result.data.get("final_answer", "")
-
                 if ctx.user_id != "anonymous":
+                    from travel_agent.memory import MemoryManager
+                    mm = MemoryManager()
+                    final_answer = result.data.get("final_answer", "")
                     # 1. 从备注提取显式偏好 (importance=5)
                     pref_keywords = ["喜欢", "偏好", "不要太", "不想", "希望", "带孩子", "老人",
                                      "不要", "不喜欢", "讨厌", "避免", "拒绝", "别", "勿"]
-                    notes = ctx.query.split("，")
+                    notes = (ctx.form.notes if ctx.form else ctx.query).split("，")
                     pref_text = ""
                     for note in notes:
                         note = note.strip()
@@ -228,7 +223,7 @@ async def _run_plan(ctx):
                                 if m.get("memory_key") != "explicit_prefs"
                             )[:500]
                             if old_text:
-                                resp = call_llm_json([
+                                resp = await asyncio.to_thread(call_llm_json, [
                                     {"role": "system", "content": (
                                         "对比用户新偏好和旧偏好。如果存在矛盾（如旧说'喜欢海边'，新说'不要海边'），"
                                         "返回需要删除的旧记忆 key 列表。返回JSON: {\"delete_keys\": [\"pref_xxx\", ...]}"
@@ -250,7 +245,7 @@ async def _run_plan(ctx):
                     if final_answer:
                         try:
                             from travel_agent.llm.client import call_llm_json
-                            resp = call_llm_json([
+                            resp = await asyncio.to_thread(call_llm_json, [
                                 {"role": "system", "content": (
                                     "从用户查询中提取1-2个隐性偏好（排除已明确说的）。"
                                     "返回JSON: {\"facts\": []}。没有则空列表。"
@@ -277,6 +272,7 @@ async def _run_plan(ctx):
                 "hotels": _safe_dict(data.get("hotels", {})),
                 "schedule": _safe_dict(data.get("schedule", {})),
                 "recommendation": _safe_dict(data.get("recommendation", {})),
+                "agent_status": data.get("agent_status", {}),
                 "evaluation": data.get("evaluation", {}),
                 "elapsed": result.metadata.get("elapsed_seconds", 0),
             }
@@ -287,36 +283,31 @@ async def _run_plan(ctx):
             ctx.status = "error"
             ctx.emit("error", data={"message": ctx.error})
 
-        try:
-            await mcp.cleanup()
-        except Exception:
-            pass
-
     except Exception as e:
         ctx.status = "error"
         ctx.error = str(e)
         ctx.emit("error", data={"message": str(e)})
+    finally:
+        if mcp is not None:
+            try:
+                await mcp.cleanup()
+            except Exception:
+                pass
 
 
 def _safe_dict(obj) -> dict:
-    """安全提取数据为 dict。"""
-    if obj is None:
+    """复制节点输出并限制文本字段的长度。"""
+    if not isinstance(obj, dict):
         return {}
-    if isinstance(obj, dict):
-        clean = {}
-        for k, v in obj.items():
-            if hasattr(v, 'data'):
-                clean[k] = _safe_dict(v.data)
-            elif isinstance(v, dict):
-                clean[k] = _safe_dict(v)
-            elif isinstance(v, str) and len(v) > 5000:
-                clean[k] = v[:5000] + "..."
-            else:
-                clean[k] = v
-        return clean
-    if hasattr(obj, 'data') and obj.data:
-        return _safe_dict(obj.data)
-    return {}
+    clean = {}
+    for key, value in obj.items():
+        if isinstance(value, dict):
+            clean[key] = _safe_dict(value)
+        elif isinstance(value, str) and len(value) > 5000:
+            clean[key] = value[:5000] + "..."
+        else:
+            clean[key] = value
+    return clean
 
 
 def start_server(host: str = "0.0.0.0", port: int = 8502):

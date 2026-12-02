@@ -1,7 +1,6 @@
 # memory/profile_store.py
 # PostgreSQL 持久化存储层（SQLite 降级）— 仅 users + user_memories
 
-import json
 import os
 from datetime import datetime
 from typing import Optional
@@ -80,6 +79,12 @@ class ProfileStore:
                 "SELECT user_id, password_hash FROM users WHERE username = :un"
             ), {"un": username}).mappings().fetchone()
         return dict(row) if row else None
+
+    def get_username(self, user_id: str) -> Optional[str]:
+        with self.engine.connect() as conn:
+            return conn.execute(text(
+                "SELECT username FROM users WHERE user_id = :uid"
+            ), {"uid": user_id}).scalar_one_or_none()
 
     # ---- 用户偏好记忆 ----
     def save_memory(self, user_id: str, memory_key: str, memory_value: str,

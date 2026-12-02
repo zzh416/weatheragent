@@ -132,11 +132,8 @@ def call_llm_with_tools(
     Returns:
         OpenAI ChatCompletion 响应对象。
     """
-    from ..utils.logger import get_logger
-    logger = get_logger("LLM")
-
     tool_names = [t.get("function", {}).get("name", "?") for t in tools]
-    _log_llm(f"call_llm_with_tools", messages, temperature, tools=tool_names)
+    _log_llm("call_llm_with_tools", messages, temperature, tools=tool_names)
     t0 = time.time()
 
     with _llm_semaphore:
