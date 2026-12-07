@@ -6,10 +6,6 @@ from .base import BaseAgent, AgentResult
 class AttractionAgent(BaseAgent):
     name = "attraction"
     description = "景点 Agent — POI 搜索"
-    skill_names = ["poi_search"]
-
-    def __init__(self, llm_client=None, mcp_manager=None):
-        super().__init__(llm_client, mcp_manager)
 
     async def run(self, task: str, context: dict) -> AgentResult:
         dest = context.get("destination", "")
@@ -19,9 +15,12 @@ class AttractionAgent(BaseAgent):
                 metadata={"status": "unavailable", "source": "none"},
             )
 
-        keywords = ", ".join(context.get("interests", [])) if context.get("interests") else "景点"
-        data, provenance = await self.execute_lookup("poi_search", {
-            "keywords": keywords, "city": dest, "types": "景点"
-        }, context)
+        interests = tuple(interest for interest in context.get("interests") or [] if isinstance(interest, str))
+        poi_type = context.get("poi_type") or "景点"
+        keywords = ", ".join(interests) or poi_type
+        data, provenance = await self.execute_task(
+            task, {"keywords": keywords, "city": dest, "types": poi_type}, context,
+            result_key="pois", terms=(dest, poi_type, *interests),
+        )
 
-        return self.collection_result(data, provenance, "pois", f"搜索了{dest}景点：{keywords}")
+        return self.collection_result(data, provenance, "pois", f"搜索了{dest}{poi_type}：{keywords}")

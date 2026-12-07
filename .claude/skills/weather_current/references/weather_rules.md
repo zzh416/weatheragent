@@ -1,5 +1,5 @@
 ## 功能说明
-查询指定城市的实时天气信息，数据来源于 OpenWeatherMap API。
+当前天气 Skill 调用高德 `maps_weather` 获取城市预报，行程的逐日预报使用 Open-Meteo。
 
 ## 使用场景
 - 用户询问"现在某地天气怎么样"

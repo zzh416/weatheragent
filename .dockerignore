@@ -1,0 +1,29 @@
+﻿# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 环境 & 密钥（不打入镜像，运行时通过 --env-file 传入）
+.env
+.env.example
+
+# Git & IDE
+.git/
+.claude/*
+!.claude/skills/
+.idea/
+.vscode/
+.venv/
+.venv-start/
+
+# 日志 & 缓存
+logs/
+*.log
+*.db
+*.db-shm
+*.db-wal
+weatheragent.tar
+
+# 文档（不需要打入镜像）
+README.md
+PROJECT_STRUCTURE.md

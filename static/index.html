@@ -56,6 +56,18 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .result .bubble td{border:1px solid #475569;padding:5px 7px;text-align:left}
 .result .bubble code{background:#334155;padding:1px 4px;border-radius:3px;font-size:.85em}
 .result .bubble strong{color:#f8fafc}
+.preference-card{margin-top:16px;padding:16px 20px;background:#1e293b;border:1px solid #475569;border-radius:12px;color:#cbd5e1;line-height:1.55}
+.preference-card h2{color:#e2e8f0;font-size:1rem;margin-bottom:4px}
+.preference-card strong{color:#f8fafc}
+.preference-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.preference-actions button{min-height:44px;padding:8px 14px;border:1px solid #64748b;border-radius:8px;background:#1e293b;color:#f1f5f9;font:inherit;font-weight:600;cursor:pointer}
+.preference-actions button:hover:not(:disabled){background:#334155}
+.preference-actions .preference-save{background:#2563eb;border-color:#2563eb;color:#fff}
+.preference-actions .preference-save:hover:not(:disabled){background:#1d4ed8}
+.preference-actions button:disabled{opacity:.65;cursor:wait}
+.preference-card :focus-visible{outline:2px solid #7dd3fc;outline-offset:3px}
+.preference-status{margin-top:8px;font-size:.9rem}
+.preference-status:empty{margin-top:0}
 .placeholder{text-align:center;color:#475569;margin-top:100px;font-size:1.5em}
 /* 日志面板 */
 .log-panel{background:#0a0f1a;border-top:1px solid #334155;max-height:160px;overflow-y:auto;padding:8px 14px;font-family:'Consolas','Monaco',monospace;font-size:.72em;color:#64748b}
@@ -135,6 +147,19 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
   <div class="log-panel" id="logs"></div>
 </div>
 </div>
+
+<template id="preferenceSuggestionTemplate">
+  <section class="preference-card" aria-label="长期偏好更新">
+    <h2>更新长期偏好？</h2>
+    <p>已保存的偏好是「<span data-previous-preference></span>」。</p>
+    <p>近期你在 <span data-preference-count></span> 次独立行程中提出「<strong data-preference-label></strong>」。是否用这项新偏好更新记忆？</p>
+    <div class="preference-actions">
+      <button type="button" class="preference-save" data-save="true">保存为长期偏好</button>
+      <button type="button" data-save="false">仅本次使用</button>
+    </div>
+    <p class="preference-status" role="status" tabindex="-1"></p>
+  </section>
+</template>
 
 <script>
 let locations = {};
@@ -419,6 +444,80 @@ function renderMarkdown(text) {
     .replace(/\n/g,'<br>');
 }
 
+function renderCompletedPlan(taskId, result) {
+  const container = document.getElementById('result');
+  if (result?.answer) {
+    const answer = document.createElement('div');
+    answer.className = 'bubble';
+    answer.innerHTML = renderMarkdown(result.answer);
+    container.replaceChildren(answer);
+  }
+
+  if (Array.isArray(result?.preference_suggestions)) {
+    for (const suggestion of result.preference_suggestions) {
+      renderPreferenceSuggestion(container, taskId, suggestion);
+    }
+  }
+}
+
+function renderPreferenceSuggestion(container, taskId, suggestion) {
+  if (typeof suggestion?.id !== 'string' || typeof suggestion.value !== 'string'
+      || typeof suggestion.previous !== 'string' || !Number.isInteger(suggestion.count) || suggestion.count < 1) return;
+
+  const user = activeUser;
+  const template = document.getElementById('preferenceSuggestionTemplate');
+  const card = template.content.firstElementChild.cloneNode(true);
+  const actions = card.querySelector('.preference-actions');
+  const buttons = actions.querySelectorAll('button');
+  const status = card.querySelector('.preference-status');
+  card.querySelector('[data-preference-count]').textContent = suggestion.count;
+  card.querySelector('[data-previous-preference]').textContent = suggestion.previous;
+  card.querySelector('[data-preference-label]').textContent = suggestion.value;
+
+  const isCurrent = () => activeUser === user && card.isConnected;
+  const finish = message => {
+    actions.hidden = true;
+    status.textContent = message;
+    status.focus({preventScroll: true});
+  };
+
+  async function decide(save) {
+    if (!isCurrent() || actions.hidden || buttons[0].disabled) return;
+    buttons.forEach(button => { button.disabled = true; });
+    status.textContent = save ? '正在保存偏好…' : '正在确认…';
+    try {
+      const response = await fetch(`/api/plan/${encodeURIComponent(taskId)}/preference`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({suggestion_id: suggestion.id, save})
+      });
+      if (!isCurrent()) return;
+      if (response.status === 401) {
+        returnToLogin('登录已过期，请重新登录。');
+        return;
+      }
+      if ([404, 409, 410].includes(response.status)) {
+        finish('此偏好确认已失效。');
+        return;
+      }
+      if (!response.ok) throw new Error('偏好请求失败');
+      const decision = await response.json();
+      if (!isCurrent()) return;
+      if (decision.saved !== save) throw new Error('无法确认偏好处理结果');
+      finish(save ? '已保存为长期偏好。' : '已选择仅用于本次行程。');
+    } catch {
+      if (isCurrent()) status.textContent = '暂时无法提交，请重试。';
+    } finally {
+      if (isCurrent() && !actions.hidden) buttons.forEach(button => { button.disabled = false; });
+    }
+  }
+
+  buttons.forEach(button => {
+    button.addEventListener('click', () => decide(button.dataset.save === 'true'));
+  });
+  container.appendChild(card);
+}
+
 async function doSubmit(request) {
   const user = activeUser;
   if (!user) return;
@@ -478,10 +577,7 @@ async function doSubmit(request) {
     eventSource.addEventListener('done', e => {
       if (currentTaskId !== task_id) return;
       const d = JSON.parse(e.data);
-      if (d.data?.result?.answer) {
-        document.getElementById('result').innerHTML =
-          '<div class="bubble">' + renderMarkdown(d.data.result.answer) + '</div>';
-      }
+      renderCompletedPlan(task_id, d.data?.result);
       addLog('[✓ 规划完成，耗时约 ' + (d.data?.result?.elapsed || '?') + 's]', 'done');
       cleanup();
     });
@@ -528,9 +624,8 @@ function startPoll() {
       if (!r.ok) return;
       const data = await r.json();
       if (currentTaskId !== taskId) return;
-      if (data.status === 'done' && data.result?.answer) {
-        document.getElementById('result').innerHTML =
-          '<div class="bubble">' + renderMarkdown(data.result.answer) + '</div>';
+      if (data.status === 'done') {
+        renderCompletedPlan(taskId, data.result);
         addLog('[✓ 规划完成（轮询获取）]', 'done');
         cleanup();
       } else if (data.status === 'error') {

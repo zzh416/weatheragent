@@ -3,11 +3,14 @@
 
 import asyncio
 import json
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from .config import MCP_SERVER_CONFIGS
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -25,6 +28,11 @@ class MCPClientManager:
         self._sessions: dict[str, Any] = {}
         self._connections: dict[str, _Connection] = {}
         self._failed: set = set()
+
+    @property
+    def connected_servers(self) -> tuple[str, ...]:
+        """返回当前已经建立会话的 MCP 服务。"""
+        return tuple(self._sessions)
 
     @property
     def active_servers(self) -> list[str]:
@@ -71,11 +79,11 @@ class MCPClientManager:
             async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
                 await asyncio.wait_for(session.initialize(), timeout=30)
                 self._sessions[server_name] = session
-                print(f"[MCPManager] {server_name} 已连接")
+                logger.info("%s 已连接", server_name, extra={"event": "mcp_connected"})
                 ready.set_result(None)
                 await stop.wait()
         except Exception as e:
-            print(f"[MCPManager] {server_name} 连接失败: {e}")
+            logger.warning("%s 连接失败 (%s)", server_name, type(e).__name__, extra={"event": "mcp_connect_failed"})
             self._failed.add(server_name)
         finally:
             self._sessions.pop(server_name, None)
@@ -102,14 +110,17 @@ class MCPClientManager:
             return {"error": f"MCP Server '{server_name}' 不可用"}
 
         try:
+            logger.info("%s/%s 开始调用", server_name, tool_name, extra={"event": "mcp_tool_called"})
             result = await session.call_tool(tool_name, arguments)
             if hasattr(result, 'isError') and result.isError:
+                logger.warning("%s/%s 返回错误", server_name, tool_name, extra={"event": "mcp_tool_failed"})
                 error_text = ""
                 if hasattr(result, 'content') and result.content:
                     for item in result.content:
                         if hasattr(item, 'text'):
                             error_text += item.text
                 return {"error": error_text or f"{tool_name} 返回错误"}
+            logger.info("%s/%s 调用完成", server_name, tool_name, extra={"event": "mcp_tool_completed"})
             if hasattr(result, 'content') and result.content:
                 texts = []
                 for item in result.content:
@@ -124,6 +135,8 @@ class MCPClientManager:
                 return "\n".join(texts) if len(texts) == 1 else texts
             return str(result)
         except Exception as e:
+            logger.warning("%s/%s 调用失败 (%s)", server_name, tool_name, type(e).__name__,
+                           extra={"event": "mcp_tool_failed"})
             return {"error": f"调用 {tool_name} 失败: {str(e) or type(e).__name__}"}
 
     def close(self) -> None:

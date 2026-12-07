@@ -17,6 +17,9 @@ LLM_API_KEY = os.getenv("DASHSCOPE_API_KEY", "your-dashscope-api-key")
 LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 LLM_MODEL = "qwen-plus"
 
+# 行程天气预报窗口，包含目的地当地当天。
+WEATHER_FORECAST_DAYS = 10
+
 # ============================================================
 # SerpAPI (Google Hotels)
 # ============================================================
@@ -28,11 +31,7 @@ SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "")
 AMAP_API_KEY = os.getenv("AMAP_API_KEY", "")
 
 # ============================================================
-# 数据库 (PostgreSQL 主存储 / SQLite 降级)
+# 数据库 (PostgreSQL)
 # ============================================================
 # DATABASE_URL 如: postgresql://user:pass@localhost:5432/travel_agent
 DATABASE_URL = os.getenv("DATABASE_URL", "")
-
-# Redis 缓存 (可选，不可用时自动降级)
-# REDIS_URL 如: redis://localhost:6379/0
-REDIS_URL = os.getenv("REDIS_URL", "")

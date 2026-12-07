@@ -5,6 +5,7 @@ requests>=2.32
 langgraph>=1,<2
 pydantic>=2,<3
 PyYAML>=6
+jsonschema>=4,<5
 
 # Web 框架 (FastAPI + SSE)
 fastapi>=0.115
@@ -17,9 +18,6 @@ mcp>=1,<2
 # 数据库 (PostgreSQL 主存储 + SQLAlchemy)
 sqlalchemy>=2.0
 psycopg2-binary>=2.9
-
-# 缓存 (Redis, 可选)
-redis>=5.0
 
 # 工具
 python-dotenv>=1.0

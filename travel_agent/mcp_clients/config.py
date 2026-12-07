@@ -9,7 +9,7 @@ import shutil
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 从 travel_agent.config 读取 API Keys（含默认值）
-from ..config import SERPAPI_API_KEY, AMAP_API_KEY
+from ..config import AMAP_API_KEY, SERPAPI_API_KEY
 
 
 def _check_prerequisites() -> dict:
@@ -24,8 +24,10 @@ def _check_prerequisites() -> dict:
     has_amap = bool(AMAP_API_KEY) and "your-" not in str(AMAP_API_KEY)
 
     # 检查 Python server 脚本
+    weather_ok = os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_servers", "weather_server.py"))
     hotel_ok = os.path.isfile(os.path.join(PROJECT_ROOT, "mcp_servers", "hotel_server.py"))
 
+    results["weather"] = weather_ok
     results["hotel"] = hotel_ok and has_serpapi
     results["amap"] = has_uvx and has_amap
 
@@ -40,6 +42,12 @@ _SERVER_READY = _check_prerequisites()
 # ============================================================
 
 MCP_SERVER_CONFIGS = {
+    "weather": {
+        "command": sys.executable,
+        "args": [os.path.join(PROJECT_ROOT, "mcp_servers", "weather_server.py")],
+        "enabled": _SERVER_READY["weather"],
+        "description": "天气预报 (Open-Meteo)",
+    },
     "hotel": {
         "command": sys.executable,
         "args": [os.path.join(PROJECT_ROOT, "mcp_servers", "hotel_server.py")],

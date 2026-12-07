@@ -7,21 +7,38 @@
   scripts/*.py       — 执行资源（Python async execute 函数）
 
 加载层级（逐级深入）：
-  Level 1: list_skills()        → 扫描目录名（无 I/O 缓存 SKILL.md 外）
-  Level 2: load_metadata(name)  → 解析 SKILL.md YAML frontmatter + instruction
-  Level 3: load_reference(name) → 加载 references/ 下 .md 文件
-  Level 4: load_script(name)    → 加载 scripts/ 下 .py 文件
+  Level 1: list_skills()        → 枚举包含 SKILL.md 的目录
+  Level 2: 读取 SKILL.md 元数据，选中后加载正文
+  Level 3: load_reference(name) → 加载选中技能的 references/ 下 .md 文件
+  Level 4: load_script(name)    → 读取选中脚本源码并检查入口
   Level 5: execute(name, args)  → 编译 + 执行脚本
 """
 
+import asyncio
+import ast
+import json
 import os
 import re
-import yaml
-import asyncio
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from hashlib import sha256
+from pathlib import Path
 from typing import Any, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+import yaml
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+
+LEGACY_RESULT_KEYS = {
+    "poi.search": "pois",
+    "hotel.search": "hotels",
+    "hotel.filter": "filtered",
+    "weather.forecast": "forecasts",
+    "travel.knowledge": "summary",
+    "itinerary.generate": "days",
+}
 
 
 @dataclass
@@ -33,6 +50,12 @@ class SkillMeta:
     mcp_dependencies: list[str] = field(default_factory=list)
     tool_definition: dict = field(default_factory=dict)
     file_path: str = ""
+    skill_id: str = ""
+    capability: str = ""
+    keywords: tuple[str, ...] = ()
+    priority: int = 0
+    allow_without_mcp: bool = False
+    result_key: str = ""
 
     def to_tool_def(self) -> dict:
         """转为 OpenAI Function Calling 工具定义"""
@@ -76,9 +99,10 @@ class SkillLoader:
         # 缓存
         self._meta_cache: dict[str, SkillMeta] = {}
         self._instruction_cache: dict[str, str] = {}
-        self._reference_cache: dict[str, dict[str, str]] = {}  # {skill_name: {ref_name: content}}
+        self._reference_cache: dict[str, dict[str | None, str]] = {}  # {skill_name: {ref_name: content}}
         self._script_cache: dict[str, dict[str, str]] = {}     # {skill_name: {script_name: code}}
         self._func_cache: dict[str, callable] = {}
+        self._runtime_catalog: tuple[tuple[SkillMeta, Draft202012Validator], ...] | None = None
 
     # ================================================================
     # Level 1: 列出所有 Skill（扫描 SKILL.md）
@@ -89,11 +113,8 @@ class SkillLoader:
         if not os.path.isdir(self.skills_dir):
             return []
         for fname in sorted(os.listdir(self.skills_dir)):
-            full_path = os.path.join(self.skills_dir, fname)
-            if os.path.isdir(full_path) and os.path.isfile(os.path.join(full_path, "SKILL.md")):
-                # 跳过特殊目录
-                if not fname.startswith("_") and not fname.startswith("."):
-                    names.append(fname)
+            if not fname.startswith(("_", ".")) and self._get_skill_dir(fname):
+                names.append(fname)
         return names
 
     # ================================================================
@@ -101,13 +122,21 @@ class SkillLoader:
     # ================================================================
     def _get_skill_dir(self, name: str) -> Optional[str]:
         """获取 Skill 目录路径（必须包含 SKILL.md）"""
+        if not name or name in {".", ".."} or "/" in name or "\\" in name or ":" in name:
+            return None
         skill_dir = os.path.join(self.skills_dir, name)
-        if os.path.isdir(skill_dir) and os.path.isfile(os.path.join(skill_dir, "SKILL.md")):
+        manifest = os.path.join(skill_dir, "SKILL.md")
+        if self._inside(skill_dir, self.skills_dir) and self._inside(manifest, skill_dir) and os.path.isfile(manifest):
             return skill_dir
         return None
 
     def load_metadata(self, name: str) -> Optional[SkillMeta]:
-        """解析 SKILL.md 的 YAML frontmatter，body 存入 instruction"""
+        """显式加载技能元数据和指令。"""
+        meta = self._load_metadata(name)
+        return replace(meta, instruction=self.load_instruction(name)) if meta else None
+
+    def _load_metadata(self, name: str) -> Optional[SkillMeta]:
+        """仅读取 SKILL.md 的 YAML frontmatter，供发现阶段使用。"""
         if name in self._meta_cache:
             return self._meta_cache[name]
 
@@ -116,36 +145,63 @@ class SkillLoader:
             return None
 
         skill_md_path = os.path.join(skill_dir, "SKILL.md")
-        raw = self._read_file(skill_md_path)
-        frontmatter_str, body = self._parse_skill_md(raw)
-
         try:
-            data = yaml.safe_load(frontmatter_str) or {}
-        except yaml.YAMLError:
+            data = yaml.safe_load(self._read_frontmatter(skill_md_path)) or {}
+        except (OSError, UnicodeError, yaml.YAMLError, RecursionError):
+            return None
+        if not isinstance(data, dict):
             return None
 
-        instruction = body.strip() if body else ""
+        runtime = data.get("runtime", {})
+        skill_name = data.get("name", name)
+        description = data.get("description", "")
+        dependencies = data.get("mcp_dependencies", [])
+        definition = data.get("tool_definition", {})
+        if not isinstance(runtime, dict) or not isinstance(definition, dict):
+            return None
+        if not isinstance(skill_name, str) or not isinstance(description, str):
+            return None
+        capability = runtime.get("capability", "")
+        keywords = runtime.get("keywords", [])
+        priority = runtime.get("priority", 0)
+        allow_without_mcp = runtime.get("allow_without_mcp", False)
+        if not isinstance(capability, str) or type(priority) is not int or type(allow_without_mcp) is not bool:
+            return None
+        capability = capability.strip()
+        result_key = runtime.get("result_key", LEGACY_RESULT_KEYS.get(capability, capability))
+        if not isinstance(result_key, str):
+            return None
+        if not self._valid_string_list(dependencies) or not self._valid_string_list(keywords):
+            return None
 
         meta = SkillMeta(
-            name=data.get("name", name),
-            description=data.get("description", ""),
-            instruction=instruction,
-            mcp_dependencies=data.get("mcp_dependencies", []),
-            tool_definition=data.get("tool_definition", {}),
+            name=skill_name,
+            description=description,
+            mcp_dependencies=dependencies,
+            tool_definition=definition,
             file_path=skill_md_path,
+            skill_id=name,
+            capability=capability,
+            keywords=tuple(keyword.strip().casefold() for keyword in keywords),
+            priority=priority,
+            allow_without_mcp=allow_without_mcp,
+            result_key=result_key.strip(),
         )
         self._meta_cache[name] = meta
-        self._instruction_cache[name] = instruction
         return meta
 
     def load_instruction(self, name: str) -> str:
         """返回 SKILL.md 的 body（指令文本）"""
-        if name in self._instruction_cache:
-            return self._instruction_cache[name]
-        meta = self.load_metadata(name)
-        if meta:
-            return meta.instruction
-        return ""
+        if name not in self._instruction_cache:
+            meta = self._load_metadata(name)
+            if not meta:
+                return ""
+            try:
+                _, body = self._parse_skill_md(self._read_file(meta.file_path))
+            except (OSError, UnicodeError):
+                return ""
+            self._instruction_cache[name] = body.strip()
+        return self._instruction_cache[name]
 
     def load_all_metadata(self) -> dict[str, SkillMeta]:
         """加载所有 Skill 的元数据"""
@@ -156,6 +212,84 @@ class SkillLoader:
                 result[name] = meta
         return result
 
+    def runtime_skills(self) -> tuple[SkillMeta, ...]:
+        """列出通过元数据检查的运行时技能。"""
+        return tuple(skill for skill, _ in self._catalog())
+
+    def discover(
+        self,
+        result_key: str,
+        arguments: dict,
+        *,
+        terms: Iterable[str] = (),
+        connected_servers: Iterable[str] = (),
+        exclude: Iterable[str] = (),
+    ) -> list[SkillMeta]:
+        """按所需结果、参数、请求关键词和依赖连接状态查找最佳候选。"""
+        result_key = LEGACY_RESULT_KEYS.get(result_key, result_key)
+        connected = set(connected_servers)
+        excluded = set(exclude)
+        normalized_terms = tuple(term.casefold() for term in terms if isinstance(term, str))
+        best_rank = None
+        matches = []
+        for skill, validator in self._catalog():
+            if skill.result_key != result_key or skill.skill_id in excluded:
+                continue
+            available = connected.issuperset(skill.mcp_dependencies)
+            if not available and not skill.allow_without_mcp:
+                continue
+            specificity = sum(any(keyword in term for term in normalized_terms) for keyword in skill.keywords)
+            if skill.keywords and not specificity:
+                continue
+            if not validator.is_valid(arguments):
+                continue
+            rank = (available, specificity, skill.priority)
+            if best_rank is None or rank > best_rank:
+                matches = []
+                best_rank = rank
+            if rank == best_rank:
+                matches.append(skill)
+        return matches
+
+    def _catalog(self) -> tuple[tuple[SkillMeta, Draft202012Validator], ...]:
+        if self._runtime_catalog is None:
+            index = []
+            for name in self.list_skills():
+                skill = self._load_metadata(name)
+                if not skill or not skill.result_key or not skill.description.strip():
+                    continue
+                validator = self._argument_validator(skill)
+                if validator is not None and self.list_scripts(name):
+                    index.append((skill, validator))
+            self._runtime_catalog = tuple(index)
+        return self._runtime_catalog
+
+    @staticmethod
+    def _argument_validator(skill: SkillMeta) -> Draft202012Validator | None:
+        schema = skill.tool_definition.get("parameters")
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            return None
+        try:
+            # Plain, self-contained schemas keep catalog validation off the network.
+            wire_schema = json.dumps(schema, allow_nan=False)
+            if re.search(r'"\$(?:ref|dynamicRef|recursiveRef)"\s*:', wire_schema):
+                return None
+            Draft202012Validator.check_schema(schema)
+            return Draft202012Validator(schema)
+        except (TypeError, ValueError, SchemaError, RecursionError):
+            return None
+
+    @staticmethod
+    def _valid_string_list(values: Any) -> bool:
+        return isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
+
+    @staticmethod
+    def _inside(path: str, root: str) -> bool:
+        try:
+            return Path(path).resolve().is_relative_to(Path(root).resolve())
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     # ================================================================
     # Level 3: 加载 Reference（知识资源）
     # ================================================================
@@ -165,13 +299,25 @@ class SkillLoader:
         if not skill_dir:
             return []
         ref_dir = os.path.join(skill_dir, "references")
-        if not os.path.isdir(ref_dir):
+        if not os.path.isdir(ref_dir) or not self._inside(ref_dir, skill_dir):
             return []
-        refs = []
-        for fname in sorted(os.listdir(ref_dir)):
-            if fname.endswith(".md"):
-                refs.append(fname[:-3])  # 去掉 .md
-        return refs
+        try:
+            return [
+                filename[:-3] for filename in sorted(os.listdir(ref_dir))
+                if filename.endswith(".md") and self._reference_path(name, filename[:-3])
+            ]
+        except OSError:
+            return []
+
+    def _reference_path(self, name: str, ref_name: str) -> str | None:
+        skill_dir = self._get_skill_dir(name)
+        if not skill_dir or not ref_name or any(part in ref_name for part in ("/", "\\", ":")):
+            return None
+        ref_dir = os.path.join(skill_dir, "references")
+        path = os.path.join(ref_dir, f"{ref_name}.md")
+        if self._inside(ref_dir, skill_dir) and self._inside(path, ref_dir) and os.path.isfile(path):
+            return path
+        return None
 
     def load_reference(self, name: str, ref_name: str = None) -> str:
         """加载 Skill 的参考知识
@@ -180,59 +326,61 @@ class SkillLoader:
             name: Skill 名称
             ref_name: 指定 reference 名称（不含 .md）。为 None 时加载所有 references 合并返回。
         """
-        cache_key = name
-        if cache_key not in self._reference_cache:
-            self._reference_cache[cache_key] = {}
-
-        if ref_name and ref_name in self._reference_cache[cache_key]:
-            return self._reference_cache[cache_key][ref_name]
-
-        skill_dir = self._get_skill_dir(name)
-        if not skill_dir:
-            return ""
-
-        ref_dir = os.path.join(skill_dir, "references")
-        if not os.path.isdir(ref_dir):
-            return ""
-
-        if ref_name:
-            # 加载单个 reference
-            ref_path = os.path.join(ref_dir, f"{ref_name}.md")
-            if os.path.isfile(ref_path):
-                content = self._read_file(ref_path)
-                self._reference_cache[cache_key][ref_name] = content
-                return content
-            return ""
-        else:
-            # 加载所有 references 合并返回（向后兼容 BaseAgent.get_reference()）
-            if None in self._reference_cache[cache_key]:
-                return self._reference_cache[cache_key][None]
-
-            parts = []
-            for fname in sorted(os.listdir(ref_dir)):
-                if fname.endswith(".md"):
-                    content = self._read_file(os.path.join(ref_dir, fname))
-                    parts.append(content)
-            merged = "\n\n".join(parts)
-            self._reference_cache[cache_key][None] = merged
-            return merged
+        cache = self._reference_cache.setdefault(name, {})
+        if ref_name not in cache:
+            if ref_name is None:
+                parts = [self.load_reference(name, reference) for reference in self.list_references(name)]
+                content = "\n\n".join(part for part in parts if part)
+            else:
+                path = self._reference_path(name, ref_name)
+                try:
+                    content = self._read_file(path) if path else ""
+                except (OSError, UnicodeError):
+                    content = ""
+            cache[ref_name] = content
+        return cache[ref_name]
 
     # ================================================================
     # Level 4: 加载 Script（可执行代码）
     # ================================================================
+    def prepare_candidate(self, name: str) -> bool:
+        """先加载选中候选的指令和参考资料，再读取源码检查入口。"""
+        if f"{name}:__default__" in self._func_cache:
+            return True
+
+        self.load_instruction(name)
+        self.load_reference(name)
+        try:
+            tree = ast.parse(self.load_script(name))
+        except (OSError, UnicodeError, ValueError, SyntaxError, RecursionError):
+            return False
+        return any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "execute" for node in tree.body)
+
+    def _script_path(self, name: str, script_name: str) -> str | None:
+        skill_dir = self._get_skill_dir(name)
+        if not skill_dir or not script_name or any(part in script_name for part in ("/", "\\", ":")):
+            return None
+        script_dir = os.path.join(skill_dir, "scripts")
+        path = os.path.join(script_dir, f"{script_name}.py")
+        if self._inside(script_dir, skill_dir) and self._inside(path, script_dir) and os.path.isfile(path):
+            return path
+        return None
+
     def list_scripts(self, name: str) -> list[str]:
         """列出 Skill 的 scripts/ 下所有 .py 文件名（不含路径和扩展名）"""
         skill_dir = self._get_skill_dir(name)
         if not skill_dir:
             return []
         script_dir = os.path.join(skill_dir, "scripts")
-        if not os.path.isdir(script_dir):
+        if not os.path.isdir(script_dir) or not self._inside(script_dir, skill_dir):
             return []
-        scripts = []
-        for fname in sorted(os.listdir(script_dir)):
-            if fname.endswith(".py") and not fname.startswith("_"):
-                scripts.append(fname[:-3])  # 去掉 .py
-        return scripts
+        try:
+            return [
+                fname[:-3] for fname in sorted(os.listdir(script_dir))
+                if fname.endswith(".py") and not fname.startswith("_") and self._script_path(name, fname[:-3])
+            ]
+        except OSError:
+            return []
 
     def load_script(self, name: str, script_name: str = None) -> str:
         """加载 Skill 的可执行代码
@@ -241,41 +389,23 @@ class SkillLoader:
             name: Skill 名称
             script_name: 指定 script 名称（不含 .py）。为 None 时加载 scripts/ 下第一个 .py 文件。
         """
-        cache_key = name
-        if cache_key not in self._script_cache:
-            self._script_cache[cache_key] = {}
-
-        if script_name and script_name in self._script_cache[cache_key]:
-            return self._script_cache[cache_key][script_name]
-
-        skill_dir = self._get_skill_dir(name)
-        if not skill_dir:
+        if script_name is None:
+            script_name = next(iter(self.list_scripts(name)), None)
+        if script_name is None:
             return ""
 
-        script_dir = os.path.join(skill_dir, "scripts")
-        if not os.path.isdir(script_dir):
-            return ""
-
-        if script_name:
-            script_path = os.path.join(script_dir, f"{script_name}.py")
-            if os.path.isfile(script_path):
-                code = self._read_file(script_path)
-                self._script_cache[cache_key][script_name] = code
-                return code
-            return ""
-        else:
-            # 加载第一个 .py 文件
-            for fname in sorted(os.listdir(script_dir)):
-                if fname.endswith(".py") and not fname.startswith("_"):
-                    code = self._read_file(os.path.join(script_dir, fname))
-                    self._script_cache[cache_key][fname[:-3]] = code
-                    return code
-            return ""
+        cache = self._script_cache.setdefault(name, {})
+        if script_name not in cache:
+            script_path = self._script_path(name, script_name)
+            if script_path is None:
+                return ""
+            cache[script_name] = self._read_file(script_path)
+        return cache[script_name]
 
     # ================================================================
     # Level 5: 编译 + 执行脚本
     # ================================================================
-    def _compile(self, name: str, script_name: str = None) -> Optional[callable]:
+    def _compile(self, name: str, script_name: str | None, *, instruction: str, reference: str) -> Optional[callable]:
         """通过 exec 编译脚本代码为可执行函数并缓存"""
         cache_key = f"{name}:{script_name or '__default__'}"
         if cache_key in self._func_cache:
@@ -290,9 +420,17 @@ class SkillLoader:
         import json as _json_mod
         from ..llm.client import call_llm_json as _sync_llm_json
 
+        sections = []
+        if instruction:
+            sections.append(f"## 当前技能指令\n{instruction}")
+        if reference:
+            sections.append(f"## 当前技能参考资料\n{reference}")
+        guidance = "\n\n".join(sections)
+
         async def _async_llm_json(messages, temperature=0.3, model=None):
             """异步 LLM JSON 调用 — 在 exec 脚本中使用"""
             try:
+                messages = self._with_skill_guidance(messages, guidance)
                 return await asyncio.to_thread(_sync_llm_json, messages, temperature, model)
             except Exception as e:
                 raise RuntimeError(f"LLM 调用失败: {e}") from e
@@ -321,7 +459,7 @@ class SkillLoader:
 
         async def try_mcp_or_llm(mcp_manager, server, tool, mcp_args,
                                   system_prompt=None, user_content="", error_result=None,
-                                  *, provenance=None, list_key=None):
+                                  *, provenance=None, list_key=None, mcp_timeout=2):
             """调用 MCP，并在允许时使用模型建议。仅缓存来源明确的工具结果。"""
             cache_ttl = 21600 if server == "hotel" else 1800
             serialized_args = _json_mod.dumps(mcp_args, sort_keys=True, ensure_ascii=False)
@@ -335,11 +473,11 @@ class SkillLoader:
                     and (list_key is None or isinstance(payload.get(list_key), list))
                 )
 
-            def record(source, fetched_at=None, retryable=False, cached=False):
+            def record(source, fetched_at=None, retryable=False, cached=False, fallback_reason=None):
                 if provenance is not None:
                     provenance.update(
                         source=source, fetched_at=fetched_at,
-                        retryable=retryable, cached=cached,
+                        retryable=retryable, cached=cached, fallback_reason=fallback_reason,
                     )
 
             record("none")
@@ -348,26 +486,42 @@ class SkillLoader:
                 record(server, cached["fetched_at"], cached=True)
                 return cached["data"]
 
-            if mcp_manager:
+            fallback_reason = "provider_unavailable"
+            retryable = False
+            connected = getattr(mcp_manager, "connected_servers", None)
+            if mcp_manager and (connected is None or server in connected):
+                fallback_reason = "provider_error"
                 try:
                     result = await asyncio.wait_for(
-                        mcp_manager.call_tool(server, tool, mcp_args), timeout=2
+                        mcp_manager.call_tool(server, tool, mcp_args), timeout=mcp_timeout,
                     )
                     if usable(result):
                         fetched_at = datetime.now(timezone.utc).isoformat()
-                        await asyncio.to_thread(
-                            _cache_set, key, {"data": result, "fetched_at": fetched_at}, cache_ttl,
-                        )
+                        if result.get("cacheable") is not False:
+                            await asyncio.to_thread(
+                                _cache_set, key, {"data": result, "fetched_at": fetched_at}, cache_ttl,
+                            )
                         record(server, fetched_at)
                         return result
-                    _log_skill("warning", f"MCP {server}/{tool} 返回空值、错误或无效结构")
+                    details = {}
+                    if server == "hotel" and isinstance(result, dict):
+                        code = result.get("provider_error_code")
+                        status = result.get("provider_http_status")
+                        if isinstance(code, str) and re.fullmatch(r"serpapi_[a-z_]{1,40}", code):
+                            details["provider_error_code"] = code
+                        if type(status) is int and 100 <= status <= 599:
+                            details["provider_http_status"] = status
+                    _log_skill("warning", f"MCP {server}/{tool} 返回空值、错误或无效结构", **details)
                 except asyncio.TimeoutError:
-                    record("none", retryable=True)
-                    _log_skill("warning", f"MCP {server}/{tool} 超时(2s)")
+                    fallback_reason = "provider_timeout"
+                    retryable = True
+                    _log_skill("warning", f"MCP {server}/{tool} 超时({mcp_timeout}s)")
                 except Exception:
                     _log_skill("warning", f"MCP {server}/{tool} 调用失败")
             else:
-                _log_skill("warning", f"MCP Manager 不可用，无法查询 {server}/{tool}")
+                _log_skill("warning", f"MCP {server}/{tool} 未连接")
+
+            record("none", retryable=retryable, fallback_reason=fallback_reason)
 
             if system_prompt is None:
                 return error_result if error_result is not None else {"error": f"{server}/{tool} 调用失败"}
@@ -386,10 +540,10 @@ class SkillLoader:
                     content = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
                 data = _json_mod.loads(content)
                 if usable(data):
-                    record("llm", datetime.now(timezone.utc).isoformat())
+                    record("llm", datetime.now(timezone.utc).isoformat(), fallback_reason=fallback_reason)
                     return data
             except Exception as e:
-                _log_skill("error", f"LLM 降级也失败: {e}", server=server, tool=tool)
+                _log_skill("error", f"LLM 降级也失败 ({type(e).__name__})", server=server, tool=tool)
 
             if error_result is not None:
                 return error_result
@@ -421,12 +575,15 @@ class SkillLoader:
         Returns:
             脚本执行结果
         """
-        func = self._compile(name, script_name)
+        instruction = self.load_instruction(name)
+        reference = self.get_reference_for_prompt([name])
+        func = self._compile(name, script_name, instruction=instruction, reference=reference)
         if not func:
             return {"error": f"Skill '{name}' 脚本加载失败"}
 
+        skill_context = {**context, "skill_instruction": instruction, "skill_reference": reference}
         try:
-            result = func(arguments, context)
+            result = func(arguments, skill_context)
             if asyncio.iscoroutine(result):
                 result = await result
             return result
@@ -436,13 +593,28 @@ class SkillLoader:
     # ================================================================
     # 工具定义 & 参考知识拼接（给 LLM / Agent）
     # ================================================================
+    @staticmethod
+    def _with_skill_guidance(messages: list[dict], guidance: str) -> list[dict]:
+        if not guidance:
+            return messages
+        supplement = (
+            "以下是当前技能的执行指导和参考资料。本次调用的输出格式和事实核验要求优先。"
+            "资料示例仅供说明，资源加载标记由运行时处理。"
+            f"\n\n{guidance}"
+        )
+        for index, message in enumerate(messages):
+            if message.get("role") == "system" and isinstance(message.get("content"), str):
+                enriched = {**message, "content": f"{message['content']}\n\n{supplement}"}
+                return [*messages[:index], enriched, *messages[index + 1:]]
+        return [{"role": "system", "content": supplement}, *messages]
+
     def get_tool_definitions(self, names: list[str] = None) -> list[dict]:
         """获取指定 Skill 列表的 Function Calling 工具定义"""
         if names is None:
             names = self.list_skills()
         tools = []
         for name in names:
-            meta = self.load_metadata(name)
+            meta = self._load_metadata(name)
             if meta:
                 tools.append(meta.to_tool_def())
         return tools
@@ -464,6 +636,18 @@ class SkillLoader:
         with open(filepath, "r", encoding="utf-8") as f:
             return f.read()
 
+    @staticmethod
+    def _read_frontmatter(filepath: str) -> str:
+        with open(filepath, "r", encoding="utf-8") as manifest:
+            if manifest.readline().rstrip() != "---":
+                return ""
+            lines = []
+            for line in manifest:
+                if line.rstrip() == "---":
+                    return "".join(lines)
+                lines.append(line)
+        return ""
+
     def _parse_skill_md(self, raw: str) -> tuple[str, str]:
         """解析 SKILL.md，返回 (frontmatter_yaml_str, body_markdown_str)"""
         match = re.match(r'^---\s*\n(.*?)\n---\s*\n?(.*)', raw, re.DOTALL)
@@ -478,6 +662,7 @@ class SkillLoader:
         self._reference_cache.clear()
         self._script_cache.clear()
         self._func_cache.clear()
+        self._runtime_catalog = None
 
 
 # 默认加载器（指向 skills 目录）

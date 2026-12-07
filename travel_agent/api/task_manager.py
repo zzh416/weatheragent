@@ -4,7 +4,7 @@
 import asyncio
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from travel_agent.schema.request import PlanForm
@@ -16,6 +16,7 @@ class TaskContext:
     def __init__(self, task_id: str, query: str, user_id: str = "anonymous", form: PlanForm | None = None):
         """初始化任务上下文：存储 task_id、query、user_id，创建 SSE 事件队列并设置状态为 pending。"""
         self.task_id = task_id
+        self.requested_at = datetime.now(timezone.utc)
         self.query = query
         self.user_id = user_id
         self.form = form

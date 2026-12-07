@@ -10,8 +10,8 @@ from .session_cache import SessionCache, get_session_cache
 class MemoryManager:
     """统一记忆管理 — 仅存偏好记忆。"""
 
-    def __init__(self, db_path: Optional[str] = None):
-        self.store = ProfileStore(db_path)
+    def __init__(self, database_url: Optional[str] = None):
+        self.store = ProfileStore(database_url)
 
     def save_memory(self, user_id: str, memory_key: str, memory_value: str,
                     memory_type: str = "general", importance: int = 1) -> None:

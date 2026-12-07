@@ -19,6 +19,7 @@ logs/
 
 # 虚拟环境
 .venv/
+.venv-start/
 
 # IDE
 .idea/

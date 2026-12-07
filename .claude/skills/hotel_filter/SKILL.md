@@ -1,5 +1,8 @@
 ---
 name: hotel_filter
+runtime:
+  result_key: filtered
+  allow_without_mcp: true
 description: 在酒店搜索结果中按价格、评分、位置等条件筛选，返回符合条件的酒店列表。
 mcp_dependencies:
   - hotel
@@ -10,8 +13,8 @@ tool_definition:
     type: object
     properties:
       hotels_data:
-        type: string
-        description: 酒店搜索结果的JSON字符串
+        type: [array, string]
+        description: 酒店候选列表，也接受旧调用的 JSON 字符串
       max_price:
         type: number
         description: 每晚上限价格
@@ -20,7 +23,7 @@ tool_definition:
         description: 最低评分
       location_keyword:
         type: string
-        description: 位置关键词筛选，如"新宿"、"秋叶原"
+        description: 附近地标的关键词。HotelAgent 通过高德行政区编码核实区县条件。
     required:
       - hotels_data
 ---

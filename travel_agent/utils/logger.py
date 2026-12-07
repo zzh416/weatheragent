@@ -1,11 +1,16 @@
 # travel_agent/utils/logger.py
-"""Agent 控制台日志。"""
+"""Agent 控制台日志及文件事件。"""
 
 import time
 import json
+import logging
 import sys
 from datetime import datetime
 from typing import Any, Optional
+
+_event_logger = logging.getLogger("travel_agent.events")
+_event_logger.addHandler(logging.NullHandler())
+_event_logger.propagate = False  # AgentLogger 已单独输出控制台详情。
 
 
 def _timestamp() -> str:
@@ -31,10 +36,15 @@ class AgentLogger:
 
     # ---- 内部 ----
 
-    def _emit(self, level: str, message: str, data: Any = None, **kwargs) -> None:
-        """将日志写入控制台。"""
+    def _emit(self, level: str, message: str, data: Any = None, *, category: str = "agent", **kwargs) -> None:
+        """打印详情，并向分类文件发送事件摘要。"""
         ts = _timestamp()
         elapsed = kwargs.pop("elapsed", None)
+        if self.tag == "LLM" or level == "LLM":
+            category = "llm"
+        logger = logging.getLogger(f"travel_agent.events.{category}.{self.tag}")
+        logger.log(logging.ERROR if level == "ERROR" else logging.INFO, message,
+                   extra={"event": level.lower(), "elapsed": elapsed})
 
         # 控制台输出
         level_colors = {
@@ -107,11 +117,11 @@ class AgentLogger:
 
     def skill(self, message: str, **kwargs) -> None:
         """Skill 执行日志"""
-        self._emit("SKILL", message, **kwargs)
+        self._emit("SKILL", message, category="skill", **kwargs)
 
     def skill_result(self, skill_name: str, data: Any = None, elapsed: Optional[float] = None) -> None:
         """Skill 返回结果"""
-        self._emit("DATA", f"{skill_name} 结果", data, elapsed=elapsed)
+        self._emit("DATA", f"{skill_name} 结果", data, category="skill", elapsed=elapsed)
 
     def data(self, message: str, data: Any = None) -> None:
         """数据日志"""

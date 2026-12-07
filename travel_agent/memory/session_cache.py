@@ -1,93 +1,74 @@
-# memory/session_cache.py
-"""Redis 会话缓存 — Agent 状态 / 临时数据。Redis 不可用时自动降级为内存 dict。"""
+"""PostgreSQL cache shared by the skill workers."""
 
-import json
-import time
-from typing import Any, Optional
-from ..config import REDIS_URL
+from functools import cache
+from typing import Any
+
+from sqlalchemy import bindparam, text
+from sqlalchemy.dialects.postgresql import JSONB
+
+from .database import get_database_engine
+
+
+_UPSERT = text("""
+    INSERT INTO session_cache (cache_key, value, expires_at)
+    VALUES (:key, :value, statement_timestamp() + make_interval(secs => :ttl))
+    ON CONFLICT (cache_key) DO UPDATE
+    SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at
+""").bindparams(bindparam("value", type_=JSONB))
+
+_CLEANUP_BATCH_SIZE = 128
+_CLEANUP = text("""
+    WITH expired AS (
+        SELECT cache_key FROM session_cache
+        WHERE expires_at <= statement_timestamp()
+        ORDER BY expires_at
+        LIMIT :limit
+        FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM session_cache
+    USING expired
+    WHERE session_cache.cache_key = expired.cache_key
+      AND session_cache.expires_at <= statement_timestamp()
+""")
 
 
 class SessionCache:
-    """轻量会话缓存。
+    """Store JSON values with database-clock expiration."""
 
-    - 有 Redis 时：持久化 + TTL，跨进程共享
-    - 无 Redis 时：内存 dict，单进程有效
-    """
+    def __init__(self, database_url: str | None = None):
+        self.engine = get_database_engine(database_url)
+        with self.engine.begin() as conn:
+            # Serialize first-time schema creation across application workers.
+            conn.execute(text("SELECT pg_advisory_xact_lock(1464156500, 2)"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS session_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    value JSONB NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL
+                )
+            """))
+            conn.execute(text("""
+                CREATE INDEX IF NOT EXISTS ix_session_cache_expires_at
+                ON session_cache (expires_at)
+            """))
 
-    def __init__(self, redis_url: str = ""):
-        """初始化时尝试连接 Redis，连接失败则自动降级为内存 dict 作为缓存后端。"""
-        self._redis = None
-        self._fallback: dict[str, tuple[Any, float]] = {}  # key → (value, expiry)
-        url = redis_url or REDIS_URL
-        if url:
-            try:
-                import redis as _redis
-                self._redis = _redis.from_url(url, decode_responses=True)
-                self._redis.ping()
-            except Exception:
-                pass
+    def get(self, key: str) -> Any:
+        with self.engine.connect() as conn:
+            return conn.execute(text("""
+                SELECT value FROM session_cache
+                WHERE cache_key = :key AND expires_at > statement_timestamp()
+            """), {"key": key}).scalar_one_or_none()
 
-    @property
-    def available(self) -> bool:
-        """检测 Redis 连接是否可用。"""
-        return self._redis is not None
-
-    def get(self, key: str) -> Optional[Any]:
-        """Redis get 取值，降级时从内存 dict 读取并检查 TTL 过期。"""
-        if self._redis:
-            raw = self._redis.get(key)
-            return json.loads(raw) if raw else None
-
-        # 内存降级
-        entry = self._fallback.get(key)
-        if entry is None:
-            return None
-        value, expiry = entry
-        if expiry and time.time() > expiry:
-            del self._fallback[key]
-            return None
-        return value
-
-    def set(self, key: str, value: any, ttl: int = 3600) -> None:
-        """Redis setex 写入 TTL，降级时存入内存 dict 并记录过期时间戳。"""
-        if self._redis:
-            self._redis.setex(key, ttl, json.dumps(value, ensure_ascii=False))
-        else:
-            self._fallback[key] = (value, time.time() + ttl if ttl else 0)
+    def set(self, key: str, value: Any, ttl: int = 3600) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(_UPSERT, {"key": key, "value": value, "ttl": ttl})
+            conn.execute(_CLEANUP, {"limit": _CLEANUP_BATCH_SIZE})
 
     def delete(self, key: str) -> None:
-        """Redis delete 删除键，降级时从内存 dict pop 移除。"""
-        if self._redis:
-            self._redis.delete(key)
-        else:
-            self._fallback.pop(key, None)
-
-    def clear(self) -> None:
-        """清空当前会话缓存（仅降级模式有效，Redis 慎用 FLUSHALL）。"""
-        if self._redis:
-            pass  # 不自动 FLUSHALL，避免误删其他 key
-        else:
-            self._fallback.clear()
-
-    def incr(self, key: str, ttl: int = 3600) -> int:
-        """自增计数器，返回新值。"""
-        if self._redis:
-            val = self._redis.incr(key)
-            self._redis.expire(key, ttl)
-            return val
-        current = self.get(key) or 0
-        current += 1
-        self.set(key, current, ttl)
-        return current
+        with self.engine.begin() as conn:
+            conn.execute(text("DELETE FROM session_cache WHERE cache_key = :key"), {"key": key})
 
 
-# 全局单例
-_cache: Optional[SessionCache] = None
-
-
+@cache
 def get_session_cache() -> SessionCache:
-    """用单例模式获取全局 SessionCache 实例。"""
-    global _cache
-    if _cache is None:
-        _cache = SessionCache()
-    return _cache
+    return SessionCache()

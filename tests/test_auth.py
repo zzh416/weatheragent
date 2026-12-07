@@ -1,7 +1,5 @@
 from contextlib import contextmanager
 from hashlib import sha256
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -10,19 +8,32 @@ from httpx import ASGITransport, AsyncClient
 from travel_agent.api import server
 from travel_agent.api.task_manager import TaskManager
 from travel_agent.auth import create_token
-from travel_agent.memory import profile_store
+from travel_agent import memory
+
+
+class ProfilesStub:
+    def __init__(self):
+        self.users = {}
+
+    def register_user(self, username, password_hash):
+        if username in self.users:
+            return None
+        user_id = f"test-user-{len(self.users) + 1}"
+        self.users[username] = {"user_id": user_id, "password_hash": password_hash}
+        return user_id
+
+    def authenticate_user(self, username):
+        return self.users.get(username)
+
+    def get_username(self, user_id):
+        return next((name for name, account in self.users.items() if account["user_id"] == user_id), None)
 
 
 @contextmanager
 def temporary_profiles():
-    with TemporaryDirectory() as directory:
-        path = str(Path(directory) / "profiles.db")
-        engine = profile_store._build_engine(path)
-        try:
-            with patch.object(profile_store, "_build_engine", return_value=engine):
-                yield
-        finally:
-            engine.dispose()
+    profiles = ProfilesStub()
+    with patch.object(memory, "ProfileStore", return_value=profiles):
+        yield profiles
 
 
 class AuthEndpointTests(IsolatedAsyncioTestCase):
@@ -31,8 +42,8 @@ class AuthEndpointTests(IsolatedAsyncioTestCase):
         salt = "0123456789abcdef0123456789abcdef"
         digest = sha256(f"{salt}{credentials['password']}".encode()).hexdigest()
 
-        with temporary_profiles():
-            user_id = profile_store.ProfileStore().register_user(credentials["username"], f"{salt}:{digest}")
+        with temporary_profiles() as profiles:
+            user_id = profiles.register_user(credentials["username"], f"{salt}:{digest}")
             self.assertIsNotNone(user_id)
             async with AsyncClient(transport=ASGITransport(app=server.app), base_url="https://test") as client:
                 response = await client.post("/api/auth/login", json=credentials)

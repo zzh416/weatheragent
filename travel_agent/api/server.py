@@ -2,13 +2,18 @@
 """FastAPI 服务 — POST 提交任务 + GET SSE 流式 + 静态页面"""
 
 import asyncio
-import json
+import logging
+from contextlib import asynccontextmanager
+from datetime import date
+from hashlib import sha256
 from pathlib import Path
+from unicodedata import normalize
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy.exc import SQLAlchemyError
 from sse_starlette.sse import EventSourceResponse
 
 from travel_agent.auth import (
@@ -19,11 +24,40 @@ from travel_agent.auth import (
     hash_password,
     verify_password,
 )
+from travel_agent.memory.preferences import preference_identity, review_preferences
 from travel_agent.schema.request import PlanForm
+from travel_agent.utils.file_logging import configure_file_logging, task_log_id
 
 from .task_manager import get_task_manager
 
-app = FastAPI(title="AI 旅行智能助手 API", version="3.0")
+logger = logging.getLogger(__name__)
+
+
+def _initialize_storage() -> None:
+    from travel_agent.memory import ProfileStore, get_session_cache
+
+    storage_logger = logging.getLogger("travel_agent.memory.startup")
+    try:
+        ProfileStore()
+        get_session_cache()
+    except (SQLAlchemyError, ValueError):
+        storage_logger.error("PostgreSQL 初始化失败", extra={"event": "storage_init_failed"})
+        raise RuntimeError("PostgreSQL 初始化失败，请检查 DATABASE_URL、数据库服务和建表权限。") from None
+    storage_logger.info("PostgreSQL 初始化完成", extra={"event": "storage_ready"})
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    configure_file_logging()
+    await asyncio.to_thread(_initialize_storage)
+    logger.info("应用启动完成", extra={"event": "service_started"})
+    try:
+        yield
+    finally:
+        logger.info("应用关闭", extra={"event": "service_stopped"})
+
+
+app = FastAPI(title="AI 旅行智能助手 API", version="3.0", lifespan=lifespan)
 
 # 静态文件
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -40,6 +74,13 @@ class PlanRequest(BaseModel):
 class AuthRequest(BaseModel):
     username: str
     password: str
+
+
+class PreferenceDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    suggestion_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    save: StrictBool
 
 
 def _start_session(request: Request, response: Response, user_id: str, username: str) -> dict:
@@ -160,10 +201,79 @@ async def get_result(task_id: str, response: Response, user_id: str = Depends(ge
     }
 
 
+@app.post("/api/plan/{task_id}/preference")
+def decide_preference(task_id: str, decision: PreferenceDecision, user_id: str = Depends(get_user_id_from_request)):
+    """保存或拒绝属于当前账号的行程偏好建议。"""
+    from travel_agent.memory import ProfileStore
+
+    ctx = get_task_manager().get(task_id)
+    if ctx is None or ctx.user_id != user_id:
+        raise HTTPException(404, "任务不存在")
+    suggestions = (ctx.result or {}).get("preference_suggestions", ())
+    if ctx.status != "done" or not any(item["id"] == decision.suggestion_id for item in suggestions):
+        raise HTTPException(409, "这份行程没有可确认的偏好建议")
+    try:
+        resolved = ProfileStore().resolve_preference_change(user_id, task_id, decision.suggestion_id, decision.save)
+    except (SQLAlchemyError, ValueError):
+        raise HTTPException(503, "暂时无法保存偏好决定，请稍后重试") from None
+    if not resolved:
+        raise HTTPException(409, "这条偏好建议已过期或已处理")
+    return {"saved": decision.save}
+
+
+def _preference_trip_key(intent: dict) -> str:
+    destination = intent.get("destination")
+    if not isinstance(destination, str):
+        return ""
+    city = "".join(normalize("NFKC", destination).casefold().split()).removesuffix("市")
+    if not city:
+        return ""
+    dates = intent.get("dates")
+    start = intent.get("check_in") or (dates.partition("~")[0].strip() if isinstance(dates, str) else "")
+    try:
+        start = date.fromisoformat(start).isoformat()
+    except (TypeError, ValueError):
+        start = ""
+    # 修改备注、酒店或返程日期的重新规划属于同一行程。
+    return sha256(f"{city}\n{start}".encode("utf-8")).hexdigest()
+
+
+async def _record_plan_preferences(ctx, intent: dict) -> list[dict]:
+    from travel_agent.memory import ProfileStore
+
+    request = (ctx.form.notes if ctx.form else ctx.query).strip()
+    if not request or ctx.user_id == "anonymous":
+        return []
+    trip_key = _preference_trip_key(ctx.form.to_intent() if ctx.form else intent)
+    store = await asyncio.to_thread(ProfileStore)
+    memories = await asyncio.to_thread(store.search_memory, ctx.user_id, memory_type="preference")
+    candidates = await asyncio.to_thread(store.recent_preference_candidates, ctx.user_id)
+    changes = await asyncio.wait_for(
+        asyncio.to_thread(review_preferences, request[:4000], memories, candidates), timeout=10,
+    )
+
+    suggestions = []
+    for change in changes:
+        if change.memory_key:
+            if trip_key:
+                suggestion = await asyncio.to_thread(
+                    store.record_preference_change, ctx.user_id, ctx.task_id, trip_key, change,
+                    requested_at=ctx.requested_at,
+                )
+                if suggestion:
+                    suggestions.append(suggestion)
+        else:
+            key = "pref_" + sha256(preference_identity(change.value).encode("utf-8")).hexdigest()
+            await asyncio.to_thread(store.save_memory, ctx.user_id, key, change.value, "preference", 5)
+    return suggestions
+
+
 async def _run_plan(ctx):
     """后台执行旅行规划任务。"""
     ctx.status = "running"
     mcp = None
+    log_token = task_log_id.set(ctx.task_id)
+    logger.info("开始生成行程", extra={"event": "plan_started"})
 
     try:
         from travel_agent.llm.client import get_client
@@ -191,79 +301,12 @@ async def _run_plan(ctx):
         })
 
         if result.success:
-            # === 偏好记忆保存 ===
-            try:
-                if ctx.user_id != "anonymous":
-                    from travel_agent.memory import MemoryManager
-                    mm = MemoryManager()
-                    final_answer = result.data.get("final_answer", "")
-                    # 1. 从备注提取显式偏好 (importance=5)
-                    pref_keywords = ["喜欢", "偏好", "不要太", "不想", "希望", "带孩子", "老人",
-                                     "不要", "不喜欢", "讨厌", "避免", "拒绝", "别", "勿"]
-                    notes = (ctx.form.notes if ctx.form else ctx.query).split("，")
-                    pref_text = ""
-                    for note in notes:
-                        note = note.strip()
-                        if any(kw in note for kw in pref_keywords):
-                            pref_text += note + "；"
-                    if pref_text:
-                        try:
-                            mm.save_memory(ctx.user_id, "explicit_prefs", pref_text.strip("；"),
-                                           memory_type="preference", importance=5)
-                        except Exception:
-                            pass
-
-                    # 2. LLM 冲突检测：新旧偏好是否矛盾
-                    if pref_text:
-                        try:
-                            from travel_agent.llm.client import call_llm_json
-                            old = mm.get_all_memories(ctx.user_id)
-                            old_text = "；".join(
-                                m["memory_value"] for m in old
-                                if m.get("memory_key") != "explicit_prefs"
-                            )[:500]
-                            if old_text:
-                                resp = await asyncio.to_thread(call_llm_json, [
-                                    {"role": "system", "content": (
-                                        "对比用户新偏好和旧偏好。如果存在矛盾（如旧说'喜欢海边'，新说'不要海边'），"
-                                        "返回需要删除的旧记忆 key 列表。返回JSON: {\"delete_keys\": [\"pref_xxx\", ...]}"
-                                    )},
-                                    {"role": "user", "content": (
-                                        f"旧偏好: {old_text}\n新偏好: {pref_text}"
-                                    )},
-                                ], temperature=0.3)
-                                parsed = json.loads(resp.choices[0].message.content)
-                                for key in (parsed.get("delete_keys") or [])[:5]:
-                                    try:
-                                        mm.delete_memory(ctx.user_id, key)
-                                    except Exception:
-                                        pass
-                        except Exception:
-                            pass
-
-                    # 3. LLM 补充隐性偏好 (importance=3)
-                    if final_answer:
-                        try:
-                            from travel_agent.llm.client import call_llm_json
-                            resp = await asyncio.to_thread(call_llm_json, [
-                                {"role": "system", "content": (
-                                    "从用户查询中提取1-2个隐性偏好（排除已明确说的）。"
-                                    "返回JSON: {\"facts\": []}。没有则空列表。"
-                                )},
-                                {"role": "user", "content": (
-                                    f"查询: {ctx.query}\n回答摘要: {final_answer[:800]}"
-                                )},
-                            ], temperature=0.3)
-                            parsed = json.loads(resp.choices[0].message.content)
-                            for fact in (parsed.get("facts") or [])[:2]:
-                                mm.save_memory(ctx.user_id, f"pref_{abs(hash(fact))%10000}", fact, memory_type="preference", importance=3)
-                        except Exception:
-                            pass
-
-            except Exception:
-                pass  # 记忆保存失败不影响主流程
-
             data = result.data or {}
+            suggestions = []
+            try:
+                suggestions = await _record_plan_preferences(ctx, _safe_dict(data.get("intent")))
+            except Exception:
+                logger.warning("旅行偏好暂时无法记录")
             final_answer = data.get("final_answer", "")
             ctx.result = {
                 "answer": final_answer,
@@ -276,23 +319,30 @@ async def _run_plan(ctx):
                 "evaluation": data.get("evaluation", {}),
                 "elapsed": result.metadata.get("elapsed_seconds", 0),
             }
+            if suggestions:
+                ctx.result["preference_suggestions"] = suggestions
             ctx.status = "done"
+            logger.info("行程生成完成", extra={"event": "plan_completed", "elapsed": ctx.result["elapsed"]})
             ctx.emit("done", data={"result": ctx.result})
         else:
             ctx.error = result.error or "未知错误"
             ctx.status = "error"
+            logger.error("行程生成失败", extra={"event": "plan_failed"})
             ctx.emit("error", data={"message": ctx.error})
 
     except Exception as e:
         ctx.status = "error"
         ctx.error = str(e)
+        logger.exception("行程任务异常", extra={"event": "plan_failed"})
         ctx.emit("error", data={"message": str(e)})
     finally:
-        if mcp is not None:
-            try:
+        try:
+            if mcp is not None:
                 await mcp.cleanup()
-            except Exception:
-                pass
+        except Exception:
+            logger.warning("清理 MCP 连接失败", extra={"event": "mcp_cleanup_failed"})
+        finally:
+            task_log_id.reset(log_token)
 
 
 def _safe_dict(obj) -> dict:

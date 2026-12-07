@@ -1,5 +1,8 @@
 ---
 name: poi_search
+runtime:
+  result_key: pois
+  allow_without_mcp: true
 description: 搜索目的地景点、美食、购物等 POI 信息。返回名称、地址、类型、评分和推荐理由。
 mcp_dependencies:
   - amap
@@ -34,9 +37,8 @@ POI 搜索专家，根据用户兴趣搜索目的地相关的景点、美食、�
 # Instructions
 1. 接收搜索关键词、城市和可选 POI 类型
 2. 优先通过高德 MCP 搜索
-3. MCP 不可用时，使用 LLM 知识推荐
-4. 返回包含名称、类型、地址、评分和推荐理由的列表
-5. 优先返回高评分结果
+3. MCP 不可用时，由 LLM 提供待核实的名称、类型和推荐理由。无法核实的地址和评分留空
+4. MCP 查询结果可保留来源提供的地址和评分。有评分时优先返回高评分结果
 
 # Resource Loading
 - 如需搜索策略: READ_REFERENCE(search_strategy)
